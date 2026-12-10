@@ -6,7 +6,6 @@ description = "A coding-agent hook that steers tool calls toward the right tool 
 authors = ["Alexandre Malucelli <alexandre@malucelli.net>"]
 license = "MIT"
 repository = "https://github.com/amalucelli/steer"
-homepage = "https://github.com/amalucelli/steer"
 readme = "README.md"
 keywords = ["hook", "agent", "claude", "codex", "shell"]
 categories = ["command-line-utilities", "development-tools"]
