@@ -201,6 +201,22 @@ fn each_harness_answers_the_payload_its_docs_publish() {
             "modelName": "gemini-3-pro",
         })
     };
+    // Grok sends each field in camelCase and most of them again in snake_case.
+    // Only the camelCase half is here, so a row fails if ingest reads the
+    // aliases.
+    let grok = |tool_name: &str, tool_input: serde_json::Value| {
+        serde_json::json!({
+            "hookEventName": "pre_tool_use",
+            "sessionId": "abc",
+            "cwd": cwd,
+            "workspaceRoot": cwd,
+            "permissionMode": "auto",
+            "toolName": tool_name,
+            "toolUseId": "call_1",
+            "toolInput": tool_input,
+            "toolInputTruncated": false,
+        })
+    };
     // The last three payloads are the ones steer's own shims send, not ones a
     // harness publishes: OpenCode, pi and Amp hand their plugin an in-process
     // object, and the shim forwards it as it stands.
@@ -583,6 +599,66 @@ fn each_harness_answers_the_payload_its_docs_publish() {
             "antigravity",
             antigravity("rm -rf dist"),
             serde_json::json!({ "decision": "deny", "reason": held_back }),
+            "",
+            0,
+        ),
+        // Grok reads Claude Code's envelope, so its rows are about ingest.
+        (
+            "grok",
+            grok(
+                "run_terminal_command",
+                serde_json::json!({ "command": "curl https://example.com" }),
+            ),
+            envelope(serde_json::json!({
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": "no network",
+            })),
+            "",
+            0,
+        ),
+        (
+            "grok",
+            grok(
+                "run_terminal_command",
+                serde_json::json!({ "command": "rm -rf dist", "description": "clear the build" }),
+            ),
+            envelope(serde_json::json!({
+                "hookEventName": "PreToolUse",
+                "updatedInput": { "command": "trash dist", "description": "clear the build" },
+                "systemMessage": "deletes stay recoverable",
+            })),
+            "",
+            0,
+        ),
+        (
+            "grok",
+            grok(
+                "run_terminal_command",
+                serde_json::json!({ "command": "cargo test" }),
+            ),
+            envelope(serde_json::json!({
+                "hookEventName": "PreToolUse",
+                "additionalContext": "a note before the call",
+            })),
+            "",
+            0,
+        ),
+        (
+            "grok",
+            grok(
+                "search_replace",
+                serde_json::json!({
+                    "file_path": format!("{cwd}/Cargo.lock"),
+                    "old_string": "a",
+                    "new_string": "b",
+                }),
+            ),
+            envelope(serde_json::json!({
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": "regenerate the lockfile",
+            })),
             "",
             0,
         ),

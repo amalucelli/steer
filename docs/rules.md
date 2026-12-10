@@ -61,7 +61,7 @@ left to match nothing.
 
 Two input fields are canonical the same way. `command` carries the shell command line wherever the
 harness keeps it — Amp's `cmd`, Windsurf's `command_line`, Antigravity's `args.CommandLine` — and
-`path` carries the file a file tool acts on. `path` is renamed only for the six harnesses that
+`path` carries the file a file tool acts on. `path` is renamed only for the seven harnesses that
 publish a file-tool schema; the other ten publish none, so nothing is renamed there and a rule
 matching `path` reaches them only if their payload already spells it that way. Guessing the name
 instead would produce a rule that matches nothing and says so nowhere.
@@ -166,7 +166,7 @@ harness that takes none it is dropped rather than degraded, and `validate` says 
   `apply_patch` under Codex. That is what lets one `default` still name a tool rather than a category.
 - `requires = ["read", "search"]` gates on capability instead: the rule reaches a harness only where
   every tool it names is one that harness has. Codex and Goose have no read and no search tool of
-  their own, so a rule pointing at one skips them and reaches the other fourteen — including whatever
+  their own, so a rule pointing at one skips them and reaches the other fifteen — including whatever
   ships next, which is what listing harnesses cannot do.
 - A message writing a token has to require that tool, and `validate` says so when it does not. Without
   it a rule writing `{read}` denies a shell command by recommending one wherever the harness has no
@@ -184,7 +184,7 @@ harness that takes none it is dropped rather than degraded, and `validate` says 
 
 ## Harnesses
 
-steer speaks to sixteen. What differs between them is where the registration goes, whether the
+steer speaks to seventeen. What differs between them is where the registration goes, whether the
 harness will accept an edited tool input, and whether it will take a note before the call runs.
 Everything else — the rule language, the match document, the strongest-action-wins resolution — is
 the same everywhere.
@@ -197,13 +197,14 @@ the same everywhere.
 | `continue` | Claude Code's settings files, which it reads itself | edits the call | arrives before the call |
 | `junie` | `~/.junie/` | edits the call | arrives before the call |
 | `gemini` | its own `settings.json`, under `BeforeTool` | edits the call | is dropped |
-| `cursor` | `.cursor/hooks.json` | edits the call | is dropped |
+| `cursor` | `.cursor/hooks.json`, also for the Grok Build desktop app | edits the call | is dropped |
 | `copilot` | `~/.copilot/hooks/` | edits the call | is dropped |
 | `crush` | `crush.json` | edits the call | arrives before the call |
 | `cline` | `.clinerules/hooks/PreToolUse`, an executable rather than a config entry | denies, carrying the command | arrives before the call |
 | `goose` | its own hooks config | denies, carrying the command | is dropped |
 | `windsurf` | its own hooks config, one entry per action | denies, carrying the command | is dropped |
 | `antigravity` | `.agents/hooks.json` or `~/.gemini/config/hooks.json` | denies, carrying the command | is dropped |
+| `grok` | `~/.grok/hooks/*.json` or `.grok/hooks/*.json` | edits the call | arrives before the call |
 | `opencode` | `.opencode/plugins/steer.js`, written by `steer init` | edits the call | is dropped |
 | `pi` | `.pi/extensions/steer.ts`, written by `steer init` | edits the call | is dropped |
 | `amp` | `.amp/plugins/steer.js`, written by `steer init` | edits the call | is dropped |
@@ -227,6 +228,13 @@ so `tool = "write"` never fires there and a rule that tells changing a file from
 tell them apart. It is registered natively rather than through `~/.claude/settings.json`, which
 Cursor also reads, because Claude Code's deny reason maps onto the field Cursor shows the person and
 nothing on the Claude side maps onto the one the model reads.
+
+**Grok Build** is two harnesses. Its CLI, `grok`, takes `--agent grok` and a hook in Claude Code's
+format. Its desktop app is Cursor renamed, and takes `--agent cursor` in `.cursor/hooks.json`. The
+CLI reads Claude Code's and Cursor's hook files as well, so a steer registered there runs a second
+time under the wrong name; `hooks = false` under `[compat.claude]` and `[compat.cursor]` in
+`~/.grok/config.toml` turns those off. Grok's hooks name a tool differently from its model, so a
+message's `{edit}` is `StrReplace` while the call arrives as `search_replace`.
 
 **Copilot CLI** documents `toolArgs` as an object and ships it as a string of JSON. steer decodes it
 on the way in; a reader that trusts the documentation finds no command and lets every rule pass.
@@ -279,19 +287,19 @@ and what became of it once the sources collapsed:
 
 ```
 source    built-in
-rule      fff-over-grep            deny · shell · claude · 15 dropped, not in `agents`
+rule      fff-over-grep            deny · shell · claude · 16 dropped, not in `agents`
           Shell searches over indexed paths belong to the fff MCP tools.
   match   any parsed.segments  head=[grep,egrep,fgrep,rg,ag,ack,ack-grep,ugrep] args!~[node_modules*,*/node_modules*] in_workspace pipeline_start
   fires   grep -rn foo src
   ignores gh pr list | grep foo
-rule      read-over-shell-pager    deny · shell · 14 agents · codex, goose: dropped, no read tool
+rule      read-over-shell-pager    deny · shell · 15 agents · codex, goose: dropped, no read tool
           Shell file reads and line-range pagers belong to a read tool.
   match   any parsed.segments  head=[sed,gsed] args=[-n,-ne,-nE,-En,--quiet,--silent] pipeline_start
   fires   sed -n 800,900p src/rules.rs
 rule      edit-over-python         deny · shell · any agent
           disabled by /home/me/.config/steer/config.toml
           Inline Python programs fed to stdin belong to a real edit tool.
-rule      trash-over-rm            rewrite → trash · shell · 11 agents · codex, cline, goose, windsurf, antigravity: deny carrying the command
+rule      trash-over-rm            rewrite → trash · shell · 12 agents · codex, cline, goose, windsurf, antigravity: deny carrying the command
           Deletes go to the trash so they stay recoverable.
   drops   -r -R -f -rf -fr -Rf -fR -rF --recursive --force
   match   any parsed.segments  head=rm
@@ -313,7 +321,7 @@ After the tool comes the rule's verdict for every harness, in three groups: the 
 ones it reaches in a weaker form, and the ones it never reaches, with the reason. `any agent` is the
 ordinary case. A group of more than five is counted rather than named, so the harnesses a rule
 treats unusually are the ones the line spells out — a rule vanishing for a harness nobody was
-thinking about is the worst thing that can happen to a ruleset, and a roll call of the fifteen that
+thinking about is the worst thing that can happen to a ruleset, and a roll call of the sixteen that
 behave is what buries it.
 
 That verdict weighs the rule's gates and each harness's capabilities, not its conditions — which is

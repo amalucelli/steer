@@ -1,7 +1,7 @@
 // The harnesses steer speaks to, one descriptor each.
 //
-// steer cannot be run against a live install of any of them: every descriptor is
-// built from that harness's published documentation, so a wrong guess is the
+// Unless a descriptor says otherwise it is built from that harness's published
+// documentation rather than from a live install, so a wrong guess is the
 // expected case. The table is shaped so correcting one costs a field rather than
 // a hunt through ingest and rendering.
 //
@@ -335,6 +335,19 @@ const ANTIGRAVITY_TOOLS: &[(&str, &str)] = &[
     ("write_to_file", "write"),
     ("grep_search", "search"),
     ("list_dir", "find"),
+];
+
+/// The names Grok's hooks report, which are not the ones its model calls:
+/// `Shell` arrives as `run_terminal_command` and `Glob` as `list_dir`. The
+/// model's own names are the descriptor's `vocabulary`.
+const GROK_TOOLS: &[(&str, &str)] = &[
+    ("run_terminal_command", "shell"),
+    ("read_file", "read"),
+    ("search_replace", "edit"),
+    ("write", "write"),
+    ("grep", "search"),
+    ("list_dir", "find"),
+    ("web_fetch", "fetch"),
 ];
 
 const OPENCODE_TOOLS: &[(&str, &str)] = &[
@@ -803,6 +816,41 @@ static ANTIGRAVITY: Harness = Harness {
     response: Response::Gemini,
 };
 
+/// The Grok Build CLI, registered in `~/.grok/hooks/`. Grok Build's desktop app
+/// is Cursor renamed and still runs `.cursor/hooks.json` under Cursor's
+/// protocol, so it takes the `cursor` descriptor rather than this one.
+///
+/// Tool names and input fields are from payloads the CLI sent. The payload
+/// repeats `toolName` and `toolInput` in snake_case, as aliases for Claude Code
+/// hooks; the camelCase pair is the one Grok documents as its own.
+static GROK: Harness = Harness {
+    agent: Agent::Grok,
+    ingest: Ingest {
+        tools: GROK_TOOLS,
+        name: "/toolName",
+        input: "/toolInput",
+        cwd: "/cwd",
+        encoded: false,
+        command: "command",
+        // `read_file` says `target_file` where the edit and write tools say
+        // `file_path`.
+        path: &["file_path", "target_file"],
+        command_in: None,
+    },
+    capabilities: Capabilities {
+        rewrite: true,
+        context: ContextAt::Pre,
+    },
+    vocabulary: Vocabulary {
+        shell: "Shell",
+        read: Some("Read"),
+        edit: Some("StrReplace"),
+        write: Some("Write"),
+        search: Some("Grep"),
+    },
+    response: Response::Claude,
+};
+
 /// The first of three harnesses steer cannot be registered into: OpenCode loads
 /// a JavaScript module into its own process and calls it, so there is no command
 /// for a config file to name. `steer init --agent opencode` writes a shim that
@@ -921,6 +969,7 @@ pub fn of(agent: Agent) -> &'static Harness {
         Agent::Goose => &GOOSE,
         Agent::Windsurf => &WINDSURF,
         Agent::Antigravity => &ANTIGRAVITY,
+        Agent::Grok => &GROK,
         Agent::Opencode => &OPENCODE,
         Agent::Pi => &PI,
         Agent::Amp => &AMP,

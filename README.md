@@ -123,12 +123,12 @@ agent. For Claude Code, add this to `~/.claude/settings.json`:
 That's all the setup. The [built-in rules](#built-in-rules) are active as soon as the hook is
 registered, with no config file.
 
-steer works with sixteen agents. Most run a hook command, and take the same line with their own
+steer works with seventeen agents. Most run a hook command, and take the same line with their own
 `--agent` name. OpenCode, pi and Amp load a plugin instead, which `steer init --agent <name>` writes.
 
 | | `--agent` |
 | --- | --- |
-| **Command hook** | `claude`, `codex`, `qwen`, `continue`, `junie`, `gemini`, `cursor`, `copilot`, `crush`, `cline`, `goose`, `windsurf`, `antigravity` |
+| **Command hook** | `claude`, `codex`, `qwen`, `continue`, `junie`, `gemini`, `cursor`, `copilot`, `crush`, `cline`, `goose`, `windsurf`, `antigravity`, `grok` |
 | **Plugin** | `opencode`, `pi`, `amp` |
 
 Always pass `--agent`. Agents copy each other's hook formats, so steer won't guess which one is

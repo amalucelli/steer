@@ -100,7 +100,7 @@ ignores = ["gh pr list | grep foo", "find . -name '*.log' -delete", "rg -n lib n
 #
 # `requires` rather than a list of harnesses: the rule is for anywhere with a
 # read tool to point at, which is everywhere except Codex and Goose. Naming the
-# other fourteen would make the next harness a rule edit.
+# rest would make the next harness a rule edit.
 [[rules]]
 name = "read-over-shell-pager"
 description = "Shell file reads and line-range pagers belong to a read tool."
