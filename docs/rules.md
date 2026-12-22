@@ -51,6 +51,11 @@ declare any — doing so is reported as a problem rather than silently passing �
 or `fetch` is compiled and checked for bad globs and unknown fields, but nothing proves it fires.
 Neither can a stop rule.
 
+`steer check '<command>'` tries one command against every rule, and exits 1 when it would be denied.
+It shows how the command was split, the rule that matched, and the rules that came closest, with each
+condition marked pass or fail. To try a file of rules before you copy it, put `--config <path>` ahead
+of the command.
+
 ## The match document
 
 Every payload carries `tool_name` plus the tool's own input fields, in one vocabulary whatever
@@ -265,6 +270,19 @@ at the start of a session when that `steer` is too old for it. If `steer hook` i
   protection from one set on getting around steer: with a shell, it could edit your steer config too.
 - A lifted rule stays lifted when you resume the session. Other sessions aren't affected.
 
+To register steer by hand instead, add this to `~/.claude/settings.json`. It checks calls before they
+run, and nothing else:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      { "hooks": [{ "type": "command", "command": "steer hook --event PreToolUse --agent claude" }] }
+    ]
+  }
+}
+```
+
 ## Harness gates
 
 - `agents = ["claude", "codex"]` gates on the harness steer was invoked for, named as `--agent`
@@ -318,7 +336,8 @@ What steer encodes per harness is the payload it sends and the answer it reads; 
 paths there are what each harness's own documentation says, and Goose's and Windsurf's are left
 unnamed because nothing in this repository records them. The last three load a plugin into their own
 process rather than spawning one, so `steer init --agent <name>` writes it and the payload steer
-reads there is the plugin's, forwarded as the harness handed it over.
+reads there is the plugin's, forwarded as the harness handed it over. `--force` replaces a plugin file
+an older steer wrote.
 
 **Codex** registrations must never set `"async": true` — an async hook cannot block, approve, or
 rewrite, so every rule quietly becomes a no-op. Codex also hash-tracks the registered command for
@@ -487,6 +506,9 @@ question rather than a finding — as likely the model taking the guidance as ro
 are counted in one `weak` line that `--all` expands. Where the rule does name the command, `signal` reports the condition that let
 the call through: `in_workspace` or `pipeline_start` is usually the escape the rule documents, an
 argument usually a spelling it misses.
+
+`--apply` marks the escapes as accepted in your config, so they are no longer reported. What the rules
+match stays the same.
 
 `--draft <name>` turns one finding into TOML and prints nothing else:
 
