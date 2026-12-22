@@ -68,6 +68,14 @@ test('a folded run keeps its count and names the rule', async $ => {
   expect(await drawn(ui)).toContain('Read 1 file')
   await ui.unmount()
 
+  const both = { ...call, output: STEERED.replace('pager:', 'pager, fff-over-grep:') }
+  const search = { ...call, output: STEERED.replace('read-over-shell-pager', 'fff-over-grep') }
+  const repeated = { ...props, calls: [call, both, search] }
+  const once = await $.ui.mount({ ...TERMINAL, component: 'ToolGroup', props: repeated })
+  const text = /steer: read-over-shell-pager, fff-over-grep$/
+  expect(await once.find({ type: 'Text', text })).toBeDefined()
+  await once.unmount()
+
   const command = 'cargo test'
   const running = { ...read, tool: 'Bash', input: { command }, isRunning: true }
   const busy = { ...props, calls: [call, running], isActive: true }

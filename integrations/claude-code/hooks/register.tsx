@@ -76,7 +76,7 @@ export const register: Register = on => {
         ))}
         <Text dimColor>
           ○ {failed.length === 1 ? label(failed[0]!) : `${failed.length} calls`} · steer:{' '}
-          {[...new Set(rules)].join(', ')}
+          {[...new Set(rules.flatMap(rule => rule!.split(', ')))].join(', ')}
         </Text>
       </Box>
     )
