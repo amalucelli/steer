@@ -49,7 +49,7 @@ export const register: Register = on => {
       return (
         <Box marginTop={1}>
           <Text dimColor>
-            ↪ {label(e.props)} · steer: {rule}
+            ↪ steer blocked {label(e.props)}: {rule}
           </Text>
         </Box>
       )
@@ -102,7 +102,7 @@ export const register: Register = on => {
           </Text>
         ))}
         <Text dimColor>
-          ↪ {refused.length === 1 ? label(refused[0]!) : `${refused.length} calls`} · steer:{' '}
+          ↪ steer blocked {refused.length === 1 ? label(refused[0]!) : `${refused.length} calls`}:{' '}
           {[...new Set(rules)].join(', ')}
         </Text>
       </Box>

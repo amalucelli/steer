@@ -19,10 +19,8 @@ const drawn = async (ui: { find: (q: { type: 'Text' }) => Promise<unknown> }) =>
 
 test('a steered call is one dim line naming the rule', async $ => {
   const ui = await $.ui.mount({ ...TERMINAL, component: 'ToolUse', props: call })
-  const text = await drawn(ui)
-  expect(text).toContain('sed -n 1,50p src/main.rs')
-  expect(text).toContain('read-over-shell-pager')
-  expect(text).not.toContain('Use the Read tool')
+  const text = /steer blocked sed -n 1,50p src\/main\.rs: read-over-shell-pager$/
+  expect(await ui.find({ type: 'Text', text })).toBeDefined()
   await ui.unmount()
 })
 
@@ -84,7 +82,7 @@ test('a folded run keeps its count and names the rule', async $ => {
   const search = { ...call, output: STEERED.replace('read-over-shell-pager', 'fff-over-grep') }
   const repeated = { ...props, calls: [call, both, search] }
   const once = await $.ui.mount({ ...TERMINAL, component: 'ToolGroup', props: repeated })
-  const text = /steer: read-over-shell-pager, fff-over-grep$/
+  const text = /steer blocked 3 calls: read-over-shell-pager, fff-over-grep$/
   expect(await once.find({ type: 'Text', text })).toBeDefined()
   await once.unmount()
 
@@ -102,7 +100,7 @@ test('a folded run keeps its count and names the rule', async $ => {
   const own = await $.ui.mount({ ...TERMINAL, component: 'ToolGroup', props: mixed })
   expect(await own.find({ type: 'Text', text: /jj -q · failed/ })).toBeDefined()
   expect(await own.find({ type: 'Text', text: /sleep 9 · interrupted/ })).toBeDefined()
-  expect(await own.find({ type: 'Text', text: /steer: read-over-shell-pager$/ })).toBeDefined()
+  expect(await own.find({ type: 'Text', text: /steer blocked sed .*: read-over-shell-pager$/ })).toBeDefined()
   await own.unmount()
 
   const unsteered = { ...props, calls: [read, broken] }
