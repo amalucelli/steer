@@ -7,7 +7,7 @@
 
 use super::ink::{paint_outcome, row, Ink};
 use super::render::render_op;
-use crate::rules::Outcome;
+use crate::rules::{Moment, Outcome};
 use crate::{config, rules, shell};
 use anyhow::{bail, Result};
 use serde_json::json;
@@ -20,13 +20,15 @@ pub fn check(rest: &[String], only: Option<&Path>) -> Result<i32> {
     let command = rest.join(" ");
     // `required` guarantees an argument, not a non-empty one.
     if command.trim().is_empty() {
-        bail!("check requires a command, e.g. steer check 'grep -rn foo src'");
+        bail!("check requires a command, e.g. steer check 'rm -rf dist'");
     }
     let cwd = std::env::current_dir()?;
-    let ruleset = config::load(
+    let (ruleset, elsewhere): (Vec<_>, Vec<_>) = config::load(
         &cwd,
         only.map_or(config::Origin::Stack, config::Origin::Only),
-    )?;
+    )?
+    .into_iter()
+    .partition(|rule| rule.spec.hears(Moment::PreTool));
     let tool_input = json!({ "command": command });
 
     let ink = Ink::new();
@@ -60,7 +62,14 @@ pub fn check(rest: &[String], only: Option<&Path>) -> Result<i32> {
     }
 
     // No harness, so a per-harness message reports every copy it carries.
-    let decision = rules::evaluate(&ruleset, "shell", &tool_input, Some(&cwd), None);
+    let decision = rules::evaluate(
+        &ruleset,
+        Moment::PreTool,
+        "shell",
+        &tool_input,
+        Some(&cwd),
+        None,
+    );
     let traces = rules::trace(&ruleset, "shell", &tool_input, Some(&cwd));
     if decision.fired.is_empty() {
         row(&ink, "matched", &ink.dim("-"));
@@ -79,6 +88,18 @@ pub fn check(rest: &[String], only: Option<&Path>) -> Result<i32> {
         row(&ink, "held", &ink.yellow(&format!("{name}: {why}")));
     }
     print_nearest(&decision, &traces, &ruleset, &ink);
+    // They match the command and have no say in whether this call runs, so they
+    // are named beside the action rather than counted in it.
+    for moment in [Moment::Skill, Moment::PostTool] {
+        let then = rules::evaluate(&elsewhere, moment, "shell", &tool_input, Some(&cwd), None);
+        for rule in &elsewhere {
+            if then.fired.contains(&rule.spec.name) {
+                let outcome = paint_outcome(&ink, rule.spec.action.outcome());
+                let name = ink.bold(&rule.spec.name);
+                row(&ink, moment.as_str(), &format!("{name}  {outcome}"));
+            }
+        }
+    }
     row(&ink, "action", &paint_outcome(&ink, decision.outcome));
     if let Some(command) = &decision.updated_command {
         row(&ink, "rewrite", &ink.bold(command));

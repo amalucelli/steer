@@ -1,0 +1,36 @@
+# A rule with the shapes the engine has to get right and no built-in combines:
+# a workspace guard, a pipeline position, a git subcommand, and escapes declared
+# as arguments.
+[[rules]]
+name = "search-over-grep"
+description = "Shell searches over workspace files belong to a search tool."
+tool = "shell"
+
+[[rules.match]]
+any = "parsed.segments"
+head = { any_of = ["grep", "rg"] }
+pipeline_start = { is = true }
+in_workspace = { is = true }
+args = { none_glob = ["node_modules*", "*/node_modules*"] }
+
+[[rules.match]]
+any = "parsed.segments"
+head = { any_of = ["find"] }
+pipeline_start = { is = true }
+in_workspace = { is = true }
+args = { none_of = ["-delete", "-exec", "-execdir"] }
+
+[[rules.match]]
+any = "parsed.segments"
+head = { any_of = ["git"] }
+"args.0" = { any_of = ["grep"] }
+pipeline_start = { is = true }
+in_workspace = { is = true }
+
+[rules.action]
+kind = "deny"
+message = "Use a search tool."
+
+[rules.test]
+fires = ["grep -rn foo src", "git grep -n RecordStore", "find . -name '*.tsx'"]
+ignores = ["gh pr list | grep foo", "find . -name '*.log' -delete", "grep -rn foo /usr/local/include"]

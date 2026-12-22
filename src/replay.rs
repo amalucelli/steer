@@ -8,9 +8,10 @@
 // Both read the same file the hook appends to, and neither writes anything.
 
 use crate::rules::{
-    self, Action, MatchBlock, Message, Outcome, Predicate, Rule, RuleSpec, TestSpec,
+    self, Action, MatchBlock, Message, Moment, Outcome, Predicate, Rule, RuleSpec, TestSpec,
+    REDACTED,
 };
-use crate::shell;
+use crate::{shell, Event};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -25,9 +26,13 @@ pub struct Entry {
     #[serde(default)]
     pub ts_ms: u64,
     #[serde(default)]
+    pub event: Option<Event>,
+    #[serde(default)]
     pub outcome: String,
     #[serde(default)]
     pub rules: Vec<String>,
+    #[serde(default)]
+    pub granted: Vec<String>,
     #[serde(default)]
     pub tool_name: String,
     #[serde(default)]
@@ -49,6 +54,12 @@ impl Entry {
             return None;
         }
         self.tool_input.get("command")?.as_str()
+    }
+
+    /// A call the rules let through. One that ran because the user lifted a rule
+    /// is not, which makes it neither an escape nor a shape nothing caught.
+    fn got_through(&self) -> bool {
+        self.outcome == "allow" && self.granted.is_empty()
     }
 }
 
@@ -97,12 +108,24 @@ pub struct Change {
 pub fn replay(entries: &[Entry], ruleset: &[Rule]) -> Vec<Change> {
     let mut changes = Vec::new();
     for entry in entries {
-        let Some(command) = entry.command() else {
+        // A masked command is not the one the rules answered.
+        let Some(command) = entry.command().filter(|c| !c.contains(REDACTED)) else {
             continue;
+        };
+        let moment = match entry.event {
+            Some(Event::PreSkillShellCommand) => Moment::Skill,
+            // The log has no output to ask these rules about again, and nothing
+            // they answer stops a call.
+            Some(Event::PostToolUse) => continue,
+            _ => Moment::PreTool,
         };
         let input = serde_json::json!({ "command": command });
         let cwd = entry.cwd.as_ref().map(PathBuf::from);
-        let decision = rules::evaluate(ruleset, "shell", &input, cwd.as_deref(), None);
+        // The user lifted those for the call, so they had no part in the answer.
+        let standing = ruleset
+            .iter()
+            .filter(|rule| !entry.granted.contains(&rule.spec.name));
+        let decision = rules::evaluate(standing, moment, "shell", &input, cwd.as_deref(), None);
         if decision.outcome.as_str() == entry.outcome {
             continue;
         }
@@ -167,7 +190,7 @@ pub fn escapes(entries: &[Entry]) -> Vec<Escape> {
             .iter()
             .enumerate()
             .take_while(|(_, e)| e.ts_ms.saturating_sub(denied.ts_ms) <= ESCAPE_WINDOW_MS)
-            .filter(|(_, e)| e.session_id == denied.session_id && e.outcome == "allow")
+            .filter(|(_, e)| e.session_id == denied.session_id && e.got_through())
             .find_map(|(offset, e)| {
                 let allowed_command = e.command()?;
                 let shared = retries(&lexed[i], &lexed[i + 1 + offset])?;
@@ -210,7 +233,15 @@ pub fn escapes(entries: &[Entry]) -> Vec<Escape> {
 pub fn closed(escape: &Escape, ruleset: &[Rule]) -> bool {
     let input = serde_json::json!({ "command": escape.allowed });
     let cwd = cwd(escape);
-    rules::evaluate(ruleset, "shell", &input, cwd.as_deref(), None).outcome != Outcome::Allow
+    let decision = rules::evaluate(
+        ruleset,
+        Moment::PreTool,
+        "shell",
+        &input,
+        cwd.as_deref(),
+        None,
+    );
+    decision.outcome != Outcome::Allow
 }
 
 /// Where the call ran, since `in_workspace` means nothing against any other
@@ -295,7 +326,7 @@ pub struct Shape {
 /// already most of a `[[rules.match]]` block.
 pub fn shapes(entries: &[Entry]) -> Vec<Shape> {
     let mut counts: Vec<Shape> = Vec::new();
-    for entry in entries.iter().filter(|e| e.outcome == "allow") {
+    for entry in entries.iter().filter(|e| e.got_through()) {
         let Some(command) = entry.command() else {
             continue;
         };
@@ -449,7 +480,7 @@ fn blast_radius() -> Vec<String> {
 pub fn draft_rule(shape: &Shape) -> Draft {
     let mut notes = vec![
         format!("{} allowed calls led with `{}`.", shape.count, shape.head),
-        "Name it for the tool you are steering toward, the way `fff-over-grep`".into(),
+        "Name it for the tool you are steering toward, the way `trash-over-rm`".into(),
         "does, and fill in the message: a deny the model cannot act on is worse".into(),
         "than no rule at all. Add `ignores` for the spellings it must leave alone.".into(),
     ];
@@ -462,7 +493,9 @@ pub fn draft_rule(shape: &Shape) -> Draft {
             tool: Some("shell".into()),
             agents: None,
             requires: Vec::new(),
+            events: None,
             blocks: vec![segment_block(&shape.head, true)],
+            until: Vec::new(),
             action: Action::Deny {
                 message: Message::default(),
             },
@@ -628,7 +661,7 @@ pub fn rephrase(escape: &Escape) -> Option<(usize, shell::Segment)> {
 /// take on a new subject.
 ///
 /// `args.0` counts as part of the name wherever a block constrains it. A
-/// wrapper carries its subject in the subcommand — `fff-over-grep` is about
+/// wrapper carries its subject in the subcommand — a search rule is about
 /// `git grep`, not about `git` — and reading the head alone files a `git diff`
 /// as a rule evaded when the rule was never pointed at it.
 ///
@@ -717,8 +750,10 @@ mod tests {
     fn entry(ts_s: u64, outcome: &str, session: &str, command: &str) -> Entry {
         Entry {
             ts_ms: ts_s * 1000,
+            event: None,
             outcome: outcome.into(),
             rules: Vec::new(),
+            granted: Vec::new(),
             tool_name: "shell".into(),
             tool_input: serde_json::json!({ "command": command }),
             session_id: Some(session.into()),
@@ -832,40 +867,25 @@ mod tests {
     #[test]
     fn a_rule_is_only_evaded_by_a_command_it_names() {
         let file: crate::config::ConfigFile =
-            toml::from_str(include_str!("builtin.toml")).expect("built-ins");
-        let rule = |name: &str| {
-            file.rules
-                .iter()
-                .find(|rule| rule.name == name)
-                .expect("a built-in")
-                .clone()
-        };
+            toml::from_str(include_str!("../tests/rules/search.toml")).expect("the search rule");
+        let search = &file.rules[0];
 
         let segment = |command: &str| shell::lex(command).into_iter().next().expect("a segment");
 
-        assert!(knows_command(
-            &rule("edit-over-python"),
-            &segment("python3 -c 'x'")
-        ));
-        assert!(!knows_command(&rule("fff-over-grep"), &segment("task x")));
+        assert!(knows_command(search, &segment("grep -c foo src")));
+        assert!(!knows_command(search, &segment("task x")));
         // A wrapper carries its subject in the subcommand: the rule is pointed
         // at `git grep`, so a `git diff` is as unrelated to it as `task` is.
-        assert!(knows_command(
-            &rule("fff-over-grep"),
-            &segment("git grep foo")
-        ));
-        assert!(!knows_command(
-            &rule("fff-over-grep"),
-            &segment("git diff --stat")
-        ));
+        assert!(knows_command(search, &segment("git grep foo")));
+        assert!(!knows_command(search, &segment("git diff --stat")));
         assert_eq!(
-            names_instead(&rule("fff-over-grep"), &segment("git diff --stat")),
+            names_instead(search, &segment("git diff --stat")),
             Some("git grep".to_string())
         );
         // The rephrase is what gets asked about, not the whole line.
         let escape = Escape {
             denied: "grep -n ts:security Taskfile.yml".into(),
-            rules: vec!["fff-over-grep".into()],
+            rules: vec![search.name.clone()],
             allowed: "task ts:security 2>&1 | tail -30".into(),
             gap_s: 43,
             shared: "ts:security".into(),
@@ -955,12 +975,9 @@ mod tests {
             &escape("cat /tmp/review.diff | head -400"),
             &ruleset
         ));
-        // The rule's documented escape rather than a hole: fff cannot index the
-        // registry, so nothing here is waiting to be closed.
-        assert!(!closed(
-            &escape("rg -n Middleware /Users/x/.cargo/registry/src/lib.rs"),
-            &ruleset
-        ));
+        // The rule's documented escape rather than a hole, so nothing here is
+        // waiting to be closed.
+        assert!(!closed(&escape("tail -f /workspace/app.log"), &ruleset));
     }
 
     #[test]

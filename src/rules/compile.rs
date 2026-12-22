@@ -14,18 +14,23 @@
 
 use super::document::document;
 use super::rewrite::splice;
-use super::spec::{Action, Predicate, RuleSpec};
+use super::spec::{Action, MatchBlock, Moment, Outcome, Predicate, RuleSpec};
 use crate::harness;
 use anyhow::{bail, Context, Result};
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use regex::Regex;
+use regex::{NoExpand, Regex};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::path::Path;
+
+/// What a redact rule leaves where a match was.
+pub const REDACTED: &str = "[redacted]";
 
 /// A rule with its globs and regexes compiled once at load.
 pub struct Rule {
     pub spec: RuleSpec,
     pub(super) blocks: Vec<CompiledBlock>,
+    until: Vec<CompiledBlock>,
 }
 
 pub(super) struct CompiledBlock {
@@ -137,6 +142,113 @@ fn gates(spec: &RuleSpec) -> Result<()> {
     Ok(())
 }
 
+/// `events` against the rest of the rule: a moment the action means nothing at,
+/// and a rule whose moments read documents with nothing in common, are both
+/// rules that would load and never do what they say.
+fn moments(spec: &RuleSpec) -> Result<()> {
+    let name = &spec.name;
+    if spec.moments().is_empty() {
+        bail!("rule `{name}`: `events` is empty, so nothing ever asks it");
+    }
+    let outcome = spec.action.outcome();
+    if let Some(moment) = spec
+        .moments()
+        .iter()
+        .find(|m| !m.takes().contains(&outcome))
+    {
+        let takes: Vec<&str> = moment.takes().iter().map(Outcome::as_str).collect();
+        bail!(
+            "rule `{name}`: a {} means nothing at `{}`, which takes {}",
+            outcome.as_str(),
+            moment.as_str(),
+            takes.join(" or ")
+        );
+    }
+    let alone = [Moment::Stop, Moment::Prompt]
+        .into_iter()
+        .find(|moment| spec.hears(*moment));
+    if let Some(moment) = alone {
+        let moment = moment.as_str();
+        if spec.moments().len() > 1 {
+            bail!("rule `{name}`: `{moment}` stands alone in `events`; write the other moments as a rule of their own");
+        }
+        if spec.tool.is_some() {
+            bail!("rule `{name}`: `tool` gates nothing at `{moment}`; match on `tool_name` inside a block instead");
+        }
+    }
+    match (spec.hears(Moment::Stop), spec.until.is_empty()) {
+        (true, true) => bail!("rule `{name}`: a `stop` rule needs an [[rules.until]] block, or nothing the model does settles it"),
+        (false, false) => bail!("rule `{name}`: [[rules.until]] belongs to a `stop` rule"),
+        _ => {}
+    }
+    if matches!(spec.action, Action::Redact {}) {
+        let blind = spec.blocks.iter().any(|block| {
+            block.any.is_some()
+                || block.all.is_some()
+                || block
+                    .conditions
+                    .get("output")
+                    .is_none_or(|predicate| predicate.matches.is_none())
+        });
+        if blind {
+            bail!("rule `{name}`: every block of a redact rule needs `output = {{ matches = \"...\" }}`, since what that matches is what gets blanked out");
+        }
+    }
+    Ok(())
+}
+
+fn compile_blocks(name: &str, blocks: &[MatchBlock]) -> Result<Vec<CompiledBlock>> {
+    let mut compiled = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        let binding = match (&block.any, &block.all) {
+            (Some(_), Some(_)) => {
+                bail!("rule `{name}`: a match block sets both any and all")
+            }
+            (Some(p), None) => Binding::Any(parse_path(p)),
+            (None, Some(p)) => Binding::All(parse_path(p)),
+            (None, None) => Binding::Root,
+        };
+        if block.conditions.is_empty() {
+            bail!("rule `{name}`: a match block has no conditions");
+        }
+        let mut conditions = Vec::with_capacity(block.conditions.len());
+        for (path, pred) in &block.conditions {
+            if pred == &Predicate::default() {
+                bail!("rule `{name}`: condition `{path}` has no operator");
+            }
+            let predicate = CompiledPredicate {
+                any_of: pred.any_of.clone(),
+                none_of: pred.none_of.clone(),
+                glob: pred
+                    .glob
+                    .as_ref()
+                    .map(|g| build_globs(g, name, path))
+                    .transpose()?,
+                none_glob: pred
+                    .none_glob
+                    .as_ref()
+                    .map(|g| build_globs(g, name, path))
+                    .transpose()?,
+                matches: pred
+                    .matches
+                    .as_ref()
+                    .map(|r| {
+                        Regex::new(r)
+                            .with_context(|| format!("rule `{name}`: bad regex `{r}` at `{path}`"))
+                    })
+                    .transpose()?,
+                is: pred.is,
+            };
+            conditions.push((path.clone(), parse_path(path), predicate));
+        }
+        compiled.push(CompiledBlock {
+            binding,
+            conditions,
+        });
+    }
+    Ok(compiled)
+}
+
 impl Rule {
     pub fn compile(spec: RuleSpec) -> Result<Rule> {
         if spec.name.trim().is_empty() {
@@ -145,6 +257,7 @@ impl Rule {
         if spec.blocks.is_empty() {
             bail!("rule `{}` has no [[rules.match]] block", spec.name);
         }
+        moments(&spec)?;
         gates(&spec)?;
         if let Action::Rewrite {
             replace_head,
@@ -160,56 +273,11 @@ impl Rule {
                 );
             }
         }
-        let mut blocks = Vec::with_capacity(spec.blocks.len());
-        for block in &spec.blocks {
-            let binding = match (&block.any, &block.all) {
-                (Some(_), Some(_)) => {
-                    bail!("rule `{}`: a match block sets both any and all", spec.name)
-                }
-                (Some(p), None) => Binding::Any(parse_path(p)),
-                (None, Some(p)) => Binding::All(parse_path(p)),
-                (None, None) => Binding::Root,
-            };
-            if block.conditions.is_empty() {
-                bail!("rule `{}`: a match block has no conditions", spec.name);
-            }
-            let mut conditions = Vec::with_capacity(block.conditions.len());
-            for (path, pred) in &block.conditions {
-                if pred == &Predicate::default() {
-                    bail!("rule `{}`: condition `{path}` has no operator", spec.name);
-                }
-                let compiled = CompiledPredicate {
-                    any_of: pred.any_of.clone(),
-                    none_of: pred.none_of.clone(),
-                    glob: pred
-                        .glob
-                        .as_ref()
-                        .map(|g| build_globs(g, &spec.name, path))
-                        .transpose()?,
-                    none_glob: pred
-                        .none_glob
-                        .as_ref()
-                        .map(|g| build_globs(g, &spec.name, path))
-                        .transpose()?,
-                    matches: pred
-                        .matches
-                        .as_ref()
-                        .map(|r| {
-                            Regex::new(r).with_context(|| {
-                                format!("rule `{}`: bad regex `{r}` at `{path}`", spec.name)
-                            })
-                        })
-                        .transpose()?,
-                    is: pred.is,
-                };
-                conditions.push((path.clone(), parse_path(path), compiled));
-            }
-            blocks.push(CompiledBlock {
-                binding,
-                conditions,
-            });
-        }
-        Ok(Rule { spec, blocks })
+        Ok(Rule {
+            blocks: compile_blocks(&spec.name, &spec.blocks)?,
+            until: compile_blocks(&spec.name, &spec.until)?,
+            spec,
+        })
     }
 
     pub(super) fn block_holds(block: &CompiledBlock, binding: &Value) -> bool {
@@ -240,13 +308,52 @@ impl Rule {
         hits
     }
 
-    /// Whether a command line trips this rule on its own, which is what an
-    /// example in the config asserts. Only the rule's own predicates are asked;
-    /// nothing else in the stack takes part.
-    pub fn fires_on(&self, command: &str, cwd: Option<&Path>) -> bool {
-        let input = json!({ "command": command });
-        let (_, doc) = document("shell", &input, cwd);
+    /// Whether an example trips this rule on its own. An example is a command
+    /// line, or the text the rule reads where it reads a tool's output or a
+    /// prompt. Only the rule's own predicates are asked; nothing else in the
+    /// stack takes part.
+    pub fn fires_on(&self, example: &str, cwd: Option<&Path>) -> bool {
+        let (tool, input) = if self.spec.hears(Moment::Prompt) {
+            ("", json!({ "prompt": example }))
+        } else if self.spec.reads_output() {
+            let tool = self.spec.tool.as_deref().unwrap_or("shell");
+            (tool, json!({ "output": [example] }))
+        } else {
+            ("shell", json!({ "command": example }))
+        };
+        let (_, doc) = document(tool, &input, cwd);
         self.matches(&doc)
+    }
+
+    /// Blanks out, in every string of `output`, what the matching blocks look
+    /// for. Keys, numbers and nesting stay as they were: Claude Code ignores a
+    /// replacement whose shape is not the tool's own.
+    pub(super) fn redact(&self, doc: &Value, output: &mut Value) {
+        blank(
+            output,
+            &Self::patterns(
+                self.blocks
+                    .iter()
+                    .filter(|block| Self::block_holds(block, doc)),
+            ),
+        );
+    }
+
+    /// Blanks out what a redact rule looks for wherever it turns up, whatever
+    /// call the rule is about: a secret is one in the log too.
+    pub fn mask(&self, value: &mut Value) {
+        if matches!(self.spec.action, Action::Redact {}) {
+            blank(value, &Self::patterns(&self.blocks));
+        }
+    }
+
+    fn patterns<'a>(blocks: impl IntoIterator<Item = &'a CompiledBlock>) -> Vec<&'a Regex> {
+        blocks
+            .into_iter()
+            .flat_map(|block| &block.conditions)
+            .filter(|(path, ..)| path == "output")
+            .filter_map(|(_, _, predicate)| predicate.matches.as_ref())
+            .collect()
     }
 
     /// What a rewrite would turn a command into, for an example to show next to
@@ -285,10 +392,16 @@ impl Rule {
     }
 
     pub(super) fn matches(&self, doc: &Value) -> bool {
-        if !self.applies_to(doc) {
-            return false;
-        }
-        self.blocks.iter().any(|block| match &block.binding {
+        self.applies_to(doc) && Self::any_holds(&self.blocks, doc)
+    }
+
+    /// Whether the call settles a `stop` rule.
+    pub(super) fn settles(&self, doc: &Value) -> bool {
+        Self::any_holds(&self.until, doc)
+    }
+
+    fn any_holds(blocks: &[CompiledBlock], doc: &Value) -> bool {
+        blocks.iter().any(|block| match &block.binding {
             Binding::Root => Self::block_holds(block, doc),
             Binding::Any(path) => match resolve(doc, path) {
                 Some(Value::Array(items)) => {
@@ -303,6 +416,21 @@ impl Rule {
                 _ => false,
             },
         })
+    }
+}
+
+fn blank(value: &mut Value, patterns: &[&Regex]) {
+    match value {
+        Value::String(text) => {
+            for pattern in patterns {
+                if let Cow::Owned(blanked) = pattern.replace_all(text, NoExpand(REDACTED)) {
+                    *text = blanked;
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| blank(item, patterns)),
+        Value::Object(fields) => fields.values_mut().for_each(|item| blank(item, patterns)),
+        _ => {}
     }
 }
 

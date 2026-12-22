@@ -19,7 +19,7 @@ fn a_heredoc_body_is_never_matched_or_rewritten() {
         assert_eq!(value, serde_json::Value::Null, "{command:?}");
     }
 
-    let value = decision(&sandbox, "cat > x.sh <<EOF\ngrep -rn foo src/\nEOF\n");
+    let value = decision(&sandbox, "cat > x.sh <<EOF\nsed -n 1,5p f.txt\nEOF\n");
     assert!(!is_denied(&value), "{value}");
 
     // The skip stops at the terminator, so a command after it is still seen.
@@ -123,8 +123,8 @@ fn a_herestring_is_unaffected() {
     sandbox.stub_binary("trash");
 
     // The herestring's target word is consumed as a redirect target, leaving
-    // `grep foo` a search.
-    assert!(is_denied(&decision(&sandbox, "grep foo <<< \"$var\"")));
+    // `python3` with no arguments.
+    assert!(is_denied(&decision(&sandbox, "python3 <<< \"$var\"")));
 
     let value = decision(&sandbox, "cat <<< \"$var\"\nrm -rf build");
     assert_eq!(

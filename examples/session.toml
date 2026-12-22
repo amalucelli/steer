@@ -143,6 +143,38 @@ fires = ["nohup npm start", "tmux new-session -d 'npm run dev'", "docker run -d 
 ignores = ["npm start", "docker run --rm postgres:16 psql --version", "docker ps"]
 
 
+# An agent that edits Rust and stops without compiling it hands over work nobody
+# has checked. This arms on the edit, settles on the check, and sends the agent
+# back once when it tries to stop in between.
+#
+# Once per round of edits, so an agent that cannot run cargo is not sent back
+# forever: the next stop goes through, and the next edit arms it again.
+#
+# Known ceiling: it proves the check ran, not that it passed. No `fires` line
+# either, since an edit is not a command line an example could spell.
+#
+# Copy it once per language: the glob and the commands are all that change.
+[[rules]]
+name = "check-rust-before-stop"
+description = "Rust edits get compiled or tested before the agent stops."
+events = ["stop"]
+
+[[rules.match]]
+tool_name = { any_of = ["edit", "write"] }
+path = { glob = ["*.rs"] }
+
+[[rules.until]]
+any = "parsed.segments"
+head = { any_of = ["cargo"] }
+"args.0" = { any_of = ["test", "clippy", "check", "build", "nextest"] }
+
+[rules.action]
+kind = "deny"
+message = """
+Rust files changed since anything last checked them. Run `cargo test` or \
+`cargo clippy`, then finish. If there is a reason not to, say so and stop."""
+
+
 # A setup wizard reads from stdin, and there is no stdin here. These are worse
 # than an editor hanging, because several of them write half a config before
 # they reach the prompt and leave it there when the call is killed.

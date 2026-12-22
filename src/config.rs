@@ -105,8 +105,14 @@ pub fn to_toml(spec: &RuleSpec) -> String {
     if !spec.requires.is_empty() {
         out.push_str(&format!("requires = {}\n", array(&spec.requires)));
     }
-    for block in &spec.blocks {
-        out.push_str("\n[[rules.match]]\n");
+    if let Some(events) = &spec.events {
+        let names: Vec<String> = events.iter().map(|m| m.as_str().to_string()).collect();
+        out.push_str(&format!("events = {}\n", array(&names)));
+    }
+    let matching = spec.blocks.iter().map(|block| ("match", block));
+    let settling = spec.until.iter().map(|block| ("until", block));
+    for (table, block) in matching.chain(settling) {
+        out.push_str(&format!("\n[[rules.{table}]]\n"));
         if let Some(path) = &block.any {
             out.push_str(&format!("any = {}\n", string(path)));
         }
@@ -140,8 +146,8 @@ pub fn to_toml(spec: &RuleSpec) -> String {
             out.push_str(&format!("add_args = {}\n", array(add_args)));
         }
     }
-    let rewrite = matches!(spec.action, Action::Rewrite { .. });
-    out.push_str(&message_toml(spec.action.message(), rewrite));
+    let optional = matches!(spec.action, Action::Rewrite { .. } | Action::Redact {});
+    out.push_str(&message_toml(spec.action.message(), optional));
 
     // Last, after the action's own tables: a section opened earlier would
     // capture every key that followed it.
@@ -169,8 +175,8 @@ pub fn to_toml(spec: &RuleSpec) -> String {
 /// A per-harness message is a table, so it has to follow every scalar the
 /// action carries.
 ///
-/// `omit_empty` is the rewrite case, where the field defaults and writing an
-/// empty one back out is noise. Deny and context require it, and a drafted rule
+/// `omit_empty` is for the actions that can go without one, where writing an
+/// empty one back out is noise at best. Deny and context require it, and a drafted rule
 /// carries an empty one deliberately — as the blank the author fills in.
 fn message_toml(message: &Message, omit_empty: bool) -> String {
     match message {
@@ -440,6 +446,8 @@ pub fn inspect(cwd: &Path, origin: Origin) -> Result<Report> {
         #[serde(rename = "match", default)]
         blocks: Vec<LocatedBlock>,
         #[serde(default)]
+        until: Vec<LocatedBlock>,
+        #[serde(default)]
         test: LocatedTest,
     }
     /// A block down to the two things a span is wanted for: the tool names it
@@ -581,6 +589,7 @@ pub fn inspect(cwd: &Path, origin: Origin) -> Result<Report> {
                 .chain(
                     rule.blocks
                         .iter()
+                        .chain(&rule.until)
                         .filter_map(|block| block.tool_name.as_ref())
                         .flat_map(|predicate| &predicate.any_of)
                         .map(|gate| (gate, format!("{:?} in tool_name", gate.get_ref()))),
@@ -600,6 +609,7 @@ pub fn inspect(cwd: &Path, origin: Origin) -> Result<Report> {
             let fields = rule
                 .blocks
                 .iter()
+                .chain(&rule.until)
                 .flat_map(|block| &block.conditions)
                 .filter(|(_, predicate)| predicate.asserts());
             for (field, _) in fields {
@@ -665,7 +675,8 @@ pub fn inspect(cwd: &Path, origin: Origin) -> Result<Report> {
         // examples are another matter: they assert what the stack does, and a
         // disabled rule does nothing.
         let live = !disabled.contains(&name);
-        let tool = spec.tool.clone();
+        let foreign =
+            spec.tool.as_deref().is_some_and(|tool| tool != "shell") && !spec.reads_output();
         let rule = match Rule::compile(spec) {
             Ok(rule) => rule,
             Err(err) => {
@@ -680,7 +691,7 @@ pub fn inspect(cwd: &Path, origin: Origin) -> Result<Report> {
             continue;
         }
         for example in examples.get(&name).into_iter().flatten() {
-            if tool.as_deref().is_some_and(|tool| tool != "shell") {
+            if foreign {
                 problems.push(Problem {
                     location: example.location.clone(),
                     detail: format!("examples are shell command lines, and rule `{name}` is gated on another tool"),
@@ -752,8 +763,8 @@ pub fn init(path: &Path, contents: &str, force: bool) -> Result<()> {
 pub const STARTER: &str = r#"# steer config. Built-in rules are active without this file; everything here
 # adds to them or switches them off.
 
-# Turn off a built-in by name. A repo with no fff index wants this one:
-# disable = ["fff-over-grep"]
+# Turn off a built-in by name:
+# disable = ["trash-over-rm"]
 
 # A rule fires when ANY of its [[rules.match]] blocks holds, and a block holds
 # when EVERY condition in it holds against ONE binding. `any` binds the block to
@@ -790,10 +801,19 @@ mod tests {
     // to `RuleSpec` from being dropped on the way out — and a dropped field is
     // silent: the paste parses, and the rule it defines is not the one it
     // replaced.
+    // The examples hold the fields no built-in uses.
     #[test]
-    fn every_built_in_survives_a_round_trip_through_the_emitter() {
-        let file: ConfigFile = toml::from_str(BUILTIN).expect("parse built-ins");
-        for spec in file.rules {
+    fn every_shipped_rule_survives_a_round_trip_through_the_emitter() {
+        let shipped = [
+            BUILTIN,
+            include_str!("../examples/secrets.toml"),
+            include_str!("../examples/session.toml"),
+        ];
+        let rules = shipped.into_iter().flat_map(|text| {
+            let file: ConfigFile = toml::from_str(text).expect("parse shipped rules");
+            file.rules
+        });
+        for spec in rules {
             let text = to_toml(&spec);
             let back: ConfigFile = toml::from_str(&text).unwrap_or_else(|e| {
                 panic!(

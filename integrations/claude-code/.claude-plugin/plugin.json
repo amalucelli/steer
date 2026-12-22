@@ -1,0 +1,10 @@
+{
+  "name": "steer",
+  "description": "Registers steer's hooks, draws its denies quietly, and lets you lift a rule for a session",
+  "author": {
+    "name": "Alexandre Guimarães Malucelli"
+  },
+  "homepage": "https://github.com/amalucelli/steer",
+  "repository": "https://github.com/amalucelli/steer",
+  "license": "MIT"
+}

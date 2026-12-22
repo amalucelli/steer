@@ -62,6 +62,7 @@ pub fn paint_outcome(ink: &Ink, outcome: Outcome) -> String {
         Outcome::Deny => ink.red("deny"),
         Outcome::Rewrite => ink.yellow("rewrite"),
         Outcome::Context => ink.cyan("context"),
+        Outcome::Redact => ink.cyan("redact"),
         Outcome::Allow => ink.green("allow"),
     }
 }

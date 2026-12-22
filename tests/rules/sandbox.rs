@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 const BIN: &str = env!("CARGO_BIN_EXE_steer");
 
+pub const SEARCH_RULE: &str = include_str!("search.toml");
+
 pub struct Sandbox {
     pub dir: PathBuf,
 }
@@ -33,6 +35,14 @@ impl Sandbox {
         Sandbox { dir }
     }
 
+    /// The built-ins plus `search-over-grep`, declared in the repo overlay so a
+    /// test keeps the global config for itself.
+    pub fn with_search_rule(name: &str) -> Sandbox {
+        let sandbox = Sandbox::new(name);
+        sandbox.write(".steer.toml", SEARCH_RULE);
+        sandbox
+    }
+
     pub fn work(&self) -> PathBuf {
         self.dir.join("work")
     }
@@ -47,11 +57,6 @@ impl Sandbox {
         let path = self.dir.join("config").join("steer").join("config.toml");
         fs::create_dir_all(path.parent().unwrap()).expect("create config dir");
         fs::write(path, contents).expect("write global config");
-    }
-
-    pub fn global_text(&self) -> String {
-        let path = self.dir.join("config").join("steer").join("config.toml");
-        fs::read_to_string(path).unwrap_or_default()
     }
 
     pub fn stub_binary(&self, name: &str) {
@@ -182,14 +187,6 @@ pub fn is_denied(value: &serde_json::Value) -> bool {
         .pointer("/hookSpecificOutput/permissionDecision")
         .and_then(serde_json::Value::as_str)
         == Some("deny")
-}
-
-pub fn denied_by(sandbox: &Sandbox, rule: &str) -> Vec<String> {
-    sandbox
-        .log_lines()
-        .into_iter()
-        .filter(|line| line.contains(rule))
-        .collect()
 }
 
 pub fn reason(value: &serde_json::Value) -> String {

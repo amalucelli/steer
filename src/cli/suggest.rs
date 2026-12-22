@@ -546,7 +546,7 @@ fn draft_cmd(
     shapes: &[replay::Shape],
     live: &[rules::Rule],
 ) -> Result<i32> {
-    // `fff-over-grep:pipeline_start` picks one of a rule's fixes; the bare name
+    // `read-over-shell-pager:pipeline_start` picks one of a rule's fixes; the bare name
     // takes the one with the most pairs behind it, which is what the report
     // leads with.
     let (name, condition) = match name.split_once(':') {

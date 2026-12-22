@@ -35,7 +35,7 @@
 //     table in `shim.rs`. The payload is then the shim's own, so step 3 reads
 //     off the shim rather than off the harness's documentation.
 
-use crate::rules::{Decision, Outcome};
+use crate::rules::{strings, Decision, Outcome};
 use crate::{Agent, Event};
 use clap::ValueEnum;
 use serde_json::{json, Map, Value};
@@ -43,6 +43,8 @@ use std::path::PathBuf;
 
 pub struct Harness {
     pub agent: Agent,
+    /// Where the harness's own documentation has steer registered.
+    pub registration: &'static str,
     pub ingest: Ingest,
     pub capabilities: Capabilities,
     pub vocabulary: Vocabulary,
@@ -67,7 +69,14 @@ pub struct Ingest {
     /// command, and Antigravity sends a list of workspace roots the pointer
     /// indexes into.
     pub cwd: &'static str,
-    /// Set where that key holds a string of JSON rather than an object. GitHub
+    /// JSON pointer to the id every call of one session shares. A `stop` rule
+    /// needs it to connect the edit that armed it to the stop that asks. The
+    /// shims send none.
+    pub session: &'static str,
+    /// JSON pointer to what the tool returned, on the harnesses whose response
+    /// steer can replace.
+    pub output: Option<&'static str>,
+    /// Set where `input` holds a string of JSON rather than an object. GitHub
     /// Copilot CLI documents `toolArgs` as an object and ships it as a string;
     /// reading the documented shape finds no command and lets every rule pass.
     pub encoded: bool,
@@ -91,21 +100,83 @@ pub struct Ingest {
     pub command_in: Option<&'static str>,
 }
 
+/// What steer can do under a harness, beyond denying a call, which works under
+/// all of them. `docs/harnesses.md` is generated from this.
 pub struct Capabilities {
-    /// Whether the harness accepts an edited tool input. Without it a rewrite
-    /// degrades to a deny carrying the replacement command, which reaches the
-    /// model as guidance rather than as an edit.
-    pub rewrite: bool,
-    pub context: ContextAt,
+    /// The call runs with an edited input.
+    pub rewrite: Support,
+    /// The call runs and the model gets a note before it does. After it is no
+    /// substitute: that answers a question nobody asked yet.
+    pub context: Support,
+    /// Rules see the commands a skill runs while it loads.
+    pub skill: Support,
+    /// The model gets a tool's output with parts blanked out.
+    pub redact: Support,
+    /// The agent is sent back to work when it tries to stop.
+    pub stop: Support,
+    /// A prompt is refused before the model reads it.
+    pub prompt: Support,
+    /// The user lifts a rule for the session.
+    pub grants: Support,
 }
 
-/// Where a harness will take a note steer injects. Pre-execution or nowhere:
-/// there is no post-execution route, because a `context` rule that arrives
-/// after the call has already answered a question nobody asked yet.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ContextAt {
-    Pre,
-    None,
+pub enum Support {
+    Yes,
+    /// Works in a lesser form, which the note names.
+    Weaker(&'static str),
+    /// The harness documents a way and steer does not use it.
+    NotYet,
+    /// The harness gives steer nothing to work with.
+    No,
+    /// The harness's documentation does not say.
+    Unknown,
+}
+
+impl Support {
+    pub fn works(&self) -> bool {
+        matches!(self, Support::Yes | Support::Weaker(_))
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Support::Yes => "yes",
+            Support::Weaker(_) => "weaker",
+            Support::NotYet => "not yet",
+            Support::No => "no",
+            Support::Unknown => "unknown",
+        }
+    }
+}
+
+const AS_DENY: Support = Support::Weaker("deny carrying the command");
+const WHOLE_OUTPUT: Support = Support::Weaker("output comes back as plain text");
+
+impl Capabilities {
+    /// Every capability under the name a report gives it.
+    pub fn all(&self) -> [(&'static str, Support); 7] {
+        [
+            ("rewrite", self.rewrite),
+            ("context", self.context),
+            ("skill", self.skill),
+            ("redact", self.redact),
+            ("stop", self.stop),
+            ("prompt", self.prompt),
+            ("grants", self.grants),
+        ]
+    }
+
+    /// Whether steer has anything to say to this event under the harness.
+    /// Unlisted ones carry a tool call, which every harness sends.
+    pub fn answers(&self, event: Event) -> bool {
+        match event {
+            Event::PreToolUse | Event::PostToolUse => true,
+            Event::PreSkillShellCommand => self.skill.works(),
+            Event::UserPromptSubmit => self.prompt.works(),
+            Event::UserPromptExpansion => self.grants.works(),
+            Event::Stop | Event::PostToolUseFailure => self.stop.works(),
+        }
+    }
 }
 
 /// What this harness's model can call, for the messages that have to name a
@@ -176,6 +247,8 @@ pub enum Response {
     /// Gemini CLI's flat `decision` and `reason`, with an edited tool input
     /// nested under `hookSpecificOutput.tool_input`.
     Gemini,
+    /// Gemini CLI's pair for a tool call, and words of its own for the rest.
+    Antigravity,
     /// Cursor's flat `permission`, with a message to the user and a message to
     /// the model as separate fields — the split that stops Cursor from reusing
     /// Claude Code's envelope.
@@ -307,11 +380,17 @@ const CLINE_TOOLS: &[(&str, &str)] = &[
     ("list_files", "find"),
 ];
 
-/// Goose's reference page names the shell and the editor and stops there, so
-/// this table stops there too. A read or a search arrives under whatever Goose
-/// calls it and reaches the rules unmapped, which is a gate that does not fire
-/// rather than one that fires on the wrong call.
+/// Goose sends its developer tools by their bare names, which are the canonical
+/// ones already. The prefixed pair is what Goose sends where the extension is
+/// namespaced.
+///
+/// `tree` maps to `find` because locating files is what both are for. Goose has
+/// no text read and no search tool; `read_image` reaches the rules unmapped.
 const GOOSE_TOOLS: &[(&str, &str)] = &[
+    ("shell", "shell"),
+    ("edit", "edit"),
+    ("write", "write"),
+    ("tree", "find"),
     ("developer__shell", "shell"),
     ("developer__text_editor", "edit"),
 ];
@@ -389,11 +468,14 @@ const AMP_TOOLS: &[(&str, &str)] = &[
 
 static CLAUDE: Harness = Harness {
     agent: Agent::Claude,
+    registration: "the steer plugin, or `~/.claude/settings.json`",
     ingest: Ingest {
         tools: CLAUDE_TOOLS,
         name: "/tool_name",
         input: "/tool_input",
         cwd: "/cwd",
+        session: "/session_id",
+        output: Some("/tool_response"),
         encoded: false,
         command: "command",
         // `NotebookEdit` is the one Claude Code tool that spells it otherwise,
@@ -403,8 +485,13 @@ static CLAUDE: Harness = Harness {
         command_in: None,
     },
     capabilities: Capabilities {
-        rewrite: true,
-        context: ContextAt::Pre,
+        rewrite: Support::Yes,
+        context: Support::Yes,
+        skill: Support::Yes,
+        redact: Support::Yes,
+        stop: Support::Yes,
+        prompt: Support::Yes,
+        grants: Support::Yes,
     },
     vocabulary: Vocabulary {
         shell: "Bash",
@@ -418,11 +505,15 @@ static CLAUDE: Harness = Harness {
 
 static CODEX: Harness = Harness {
     agent: Agent::Codex,
+    registration:
+        "`~/.codex/hooks.json`, a `[hooks]` table in `~/.codex/config.toml`, or `.codex/hooks.json`",
     ingest: Ingest {
         tools: CODEX_TOOLS,
         name: "/tool_name",
         input: "/tool_input",
         cwd: "/cwd",
+        session: "/session_id",
+        output: Some("/tool_response"),
         encoded: false,
         command: "command",
         // `apply_patch` carries a patch rather than a path, so there is no
@@ -434,8 +525,13 @@ static CODEX: Harness = Harness {
         // Codex accepts `updatedInput` only together with an approval, and its
         // `ask` decision is unimplemented, so there is no way to edit the call
         // and still route it through the user.
-        rewrite: false,
-        context: ContextAt::Pre,
+        rewrite: AS_DENY,
+        context: Support::Yes,
+        skill: Support::No,
+        redact: WHOLE_OUTPUT,
+        stop: Support::Yes,
+        prompt: Support::Yes,
+        grants: Support::No,
     },
     vocabulary: Vocabulary {
         shell: "shell",
@@ -452,19 +548,27 @@ static CODEX: Harness = Harness {
 
 static QWEN: Harness = Harness {
     agent: Agent::Qwen,
+    registration: "its own `settings.json`",
     ingest: Ingest {
         tools: GEMINI_TOOLS,
         name: "/tool_name",
         input: "/tool_input",
         cwd: "/cwd",
+        session: "/session_id",
+        output: Some("/tool_response"),
         encoded: false,
         command: "command",
         path: &[],
         command_in: None,
     },
     capabilities: Capabilities {
-        rewrite: true,
-        context: ContextAt::Pre,
+        rewrite: Support::Yes,
+        context: Support::Yes,
+        skill: Support::No,
+        redact: Support::Yes,
+        stop: Support::Unknown,
+        prompt: Support::Unknown,
+        grants: Support::NotYet,
     },
     vocabulary: Vocabulary {
         shell: "run_shell_command",
@@ -482,19 +586,28 @@ static QWEN: Harness = Harness {
 /// this descriptor exists is the day they stop.
 static CONTINUE: Harness = Harness {
     agent: Agent::Continue,
+    registration: "Claude Code's settings files, which it reads itself",
     ingest: Ingest {
         tools: CONTINUE_TOOLS,
         name: "/tool_name",
         input: "/tool_input",
         cwd: "/cwd",
+        session: "/session_id",
+        output: None,
         encoded: false,
         command: "command",
         path: &[],
         command_in: None,
     },
     capabilities: Capabilities {
-        rewrite: true,
-        context: ContextAt::Pre,
+        rewrite: Support::Yes,
+        context: Support::Yes,
+        skill: Support::No,
+        // MCP tools only.
+        redact: Support::NotYet,
+        stop: Support::Unknown,
+        prompt: Support::Unknown,
+        grants: Support::No,
     },
     vocabulary: Vocabulary {
         shell: "Bash",
@@ -512,19 +625,29 @@ static CONTINUE: Harness = Harness {
 /// reason.
 static JUNIE: Harness = Harness {
     agent: Agent::Junie,
+    registration: "`~/.junie/config.json`",
     ingest: Ingest {
         tools: JUNIE_TOOLS,
         name: "/tool_name",
         input: "/tool_input",
         cwd: "/cwd",
+        session: "/session_id",
+        output: Some("/tool_response/output"),
         encoded: false,
         command: "command",
         path: &[],
         command_in: None,
     },
     capabilities: Capabilities {
-        rewrite: true,
-        context: ContextAt::Pre,
+        rewrite: Support::Yes,
+        context: Support::Yes,
+        skill: Support::No,
+        redact: Support::Yes,
+        // It has a stop hook, and its payload names no session, so there is no
+        // telling what was edited before it.
+        stop: Support::No,
+        prompt: Support::Unknown,
+        grants: Support::No,
     },
     vocabulary: Vocabulary {
         shell: "Bash",
@@ -551,19 +674,30 @@ static JUNIE: Harness = Harness {
 /// the same doc calls "preferred for all logic".
 static GEMINI: Harness = Harness {
     agent: Agent::Gemini,
+    registration:
+        "its own `settings.json`, under `BeforeTool`, `AfterTool`, `BeforeAgent` and `AfterAgent`",
     ingest: Ingest {
         tools: GEMINI_TOOLS,
         name: "/tool_name",
         input: "/tool_input",
         cwd: "/cwd",
+        session: "/session_id",
+        // `returnDisplay` beside it is for the person, so what replaces the
+        // result is built from what the model reads.
+        output: Some("/tool_response/llmContent"),
         encoded: false,
         command: "command",
         path: &[],
         command_in: None,
     },
     capabilities: Capabilities {
-        rewrite: true,
-        context: ContextAt::None,
+        rewrite: Support::Yes,
+        context: Support::No,
+        skill: Support::No,
+        redact: WHOLE_OUTPUT,
+        stop: Support::Yes,
+        prompt: Support::Yes,
+        grants: Support::No,
     },
     vocabulary: Vocabulary {
         shell: "run_shell_command",
@@ -584,21 +718,30 @@ static GEMINI: Harness = Harness {
 /// invisible to the thing it is arguing with.
 static CURSOR: Harness = Harness {
     agent: Agent::Cursor,
+    registration: "`.cursor/hooks.json`, also for the Grok Build desktop app",
     ingest: Ingest {
         tools: CURSOR_TOOLS,
         name: "/tool_name",
         input: "/tool_input",
         cwd: "/cwd",
+        session: "/conversation_id",
+        output: None,
         encoded: false,
         command: "command",
         path: &[],
         command_in: None,
     },
     capabilities: Capabilities {
-        rewrite: true,
+        rewrite: Support::Yes,
         // `additional_context` is a postToolUse field on Cursor, and steer has
         // no post-execution route for a note.
-        context: ContextAt::None,
+        context: Support::No,
+        skill: Support::No,
+        // MCP tools only.
+        redact: Support::NotYet,
+        stop: Support::Yes,
+        prompt: Support::Yes,
+        grants: Support::No,
     },
     vocabulary: Vocabulary {
         shell: "Shell",
@@ -616,11 +759,14 @@ static CURSOR: Harness = Harness {
 /// is the other half of the same bug.
 static COPILOT: Harness = Harness {
     agent: Agent::Copilot,
+    registration: "`~/.copilot/hooks/`, under the camelCase event names",
     ingest: Ingest {
         tools: COPILOT_TOOLS,
         name: "/toolName",
         input: "/toolArgs",
         cwd: "/cwd",
+        session: "/sessionId",
+        output: Some("/toolResult"),
         encoded: true,
         command: "command",
         path: &[],
@@ -630,8 +776,14 @@ static COPILOT: Harness = Harness {
         // `modifiedArgs` replaces the arguments outright rather than merging.
         // Harmless here: steer hands back the object the harness sent with the
         // command edited, so nothing it did not know about can be dropped.
-        rewrite: true,
-        context: ContextAt::None,
+        rewrite: Support::Yes,
+        context: Support::No,
+        skill: Support::No,
+        redact: Support::Yes,
+        stop: Support::Yes,
+        // Only a hook written against its SDK is listened to here.
+        prompt: Support::No,
+        grants: Support::No,
     },
     vocabulary: Vocabulary {
         shell: "bash",
@@ -653,19 +805,27 @@ static COPILOT: Harness = Harness {
 /// has no rule steer can express, so steer keeps exiting 0.
 static CRUSH: Harness = Harness {
     agent: Agent::Crush,
+    registration: "`crush.json`",
     ingest: Ingest {
         tools: CRUSH_TOOLS,
         name: "/tool_name",
         input: "/tool_input",
         cwd: "/cwd",
+        session: "/session_id",
+        output: None,
         encoded: false,
         command: "command",
         path: &[],
         command_in: None,
     },
     capabilities: Capabilities {
-        rewrite: true,
-        context: ContextAt::Pre,
+        rewrite: Support::Yes,
+        context: Support::Yes,
+        skill: Support::No,
+        redact: Support::NotYet,
+        stop: Support::No,
+        prompt: Support::No,
+        grants: Support::No,
     },
     vocabulary: Vocabulary {
         shell: "bash",
@@ -677,15 +837,20 @@ static CRUSH: Harness = Harness {
     response: Response::Crush,
 };
 
-/// Registered as an executable at `.clinerules/hooks/PreToolUse`, and the only
-/// harness naming the tool `tool` and its arguments `parameters`.
+/// The only harness naming the tool `tool` and its arguments `parameters`.
+///
+/// Its hooks page now covers SDK plugins alone, so everything past the tool
+/// call is unknown rather than absent.
 static CLINE: Harness = Harness {
     agent: Agent::Cline,
+    registration: "`.clinerules/hooks/PreToolUse`, an executable rather than a config entry",
     ingest: Ingest {
         tools: CLINE_TOOLS,
         name: "/tool",
         input: "/parameters",
         cwd: "/cwd",
+        session: "/session_id",
+        output: None,
         encoded: false,
         command: "command",
         path: &["path"],
@@ -694,8 +859,13 @@ static CLINE: Harness = Harness {
     capabilities: Capabilities {
         // Cline's response has no input field of any kind, so a rewrite has
         // nowhere to land and degrades to a deny carrying the command.
-        rewrite: false,
-        context: ContextAt::Pre,
+        rewrite: AS_DENY,
+        context: Support::Yes,
+        skill: Support::Unknown,
+        redact: Support::Unknown,
+        stop: Support::Unknown,
+        prompt: Support::Unknown,
+        grants: Support::Unknown,
     },
     vocabulary: Vocabulary {
         shell: "execute_command",
@@ -718,11 +888,14 @@ static CLINE: Harness = Harness {
 /// model or nowhere.
 static GOOSE: Harness = Harness {
     agent: Agent::Goose,
+    registration: "its own hooks config",
     ingest: Ingest {
         tools: GOOSE_TOOLS,
         name: "/tool_name",
         input: "/tool_input",
         cwd: "/working_dir",
+        session: "/session_id",
+        output: None,
         encoded: false,
         command: "command",
         path: &[],
@@ -732,17 +905,22 @@ static GOOSE: Harness = Harness {
         // Not documented either way, and the sources that disagree about Goose
         // disagree here too. Absent is the safe reading: a rewrite degrades to
         // a deny the model can act on rather than to an edit Goose ignores.
-        rewrite: false,
-        context: ContextAt::None,
+        rewrite: AS_DENY,
+        context: Support::No,
+        skill: Support::No,
+        redact: Support::No,
+        stop: Support::NotYet,
+        prompt: Support::No,
+        grants: Support::No,
     },
     vocabulary: Vocabulary {
-        shell: "developer__shell",
+        shell: "shell",
         // Goose's reference page enumerates neither, and absence is all there
         // is to infer from.
         read: None,
         search: None,
-        edit: Some("developer__text_editor"),
-        write: Some("developer__text_editor"),
+        edit: Some("edit"),
+        write: Some("write"),
     },
     response: Response::Junie,
 };
@@ -751,19 +929,27 @@ static GOOSE: Harness = Harness {
 /// and the command beside the working directory under `tool_info`.
 static WINDSURF: Harness = Harness {
     agent: Agent::Windsurf,
+    registration: "its own hooks config, one entry per action",
     ingest: Ingest {
         tools: WINDSURF_TOOLS,
         name: "/agent_action_name",
         input: "/tool_info",
         cwd: "/tool_info/cwd",
+        session: "/trajectory_id",
+        output: None,
         encoded: false,
         command: "command_line",
         path: &["file_path"],
         command_in: None,
     },
     capabilities: Capabilities {
-        rewrite: false,
-        context: ContextAt::None,
+        rewrite: AS_DENY,
+        context: Support::No,
+        skill: Support::No,
+        redact: Support::Unknown,
+        stop: Support::NotYet,
+        prompt: Support::Unknown,
+        grants: Support::No,
     },
     // The least verified field in this file. Windsurf documents the action
     // names it fires hooks on, never the names Cascade calls its own tools by,
@@ -786,16 +972,18 @@ static WINDSURF: Harness = Harness {
 ///
 /// Its decision enum is the widest here: `allow`, `deny`, `ask`, `force_ask` and
 /// `deny_unless_prior_grant`, plus `permissionOverrides`. steer says `allow` and
-/// `deny`, which makes the response Gemini CLI's flat pair exactly, so it reuses
-/// that variant. A note rides on `systemMessage` there, which Antigravity does
-/// not document.
+/// `deny`, which makes the answer to a tool call Gemini CLI's flat pair exactly.
+/// A note rides on `systemMessage` there, which Antigravity does not document.
 static ANTIGRAVITY: Harness = Harness {
     agent: Agent::Antigravity,
+    registration: "`.agents/hooks.json` or `~/.gemini/config/hooks.json`",
     ingest: Ingest {
         tools: ANTIGRAVITY_TOOLS,
         name: "/toolCall/name",
         input: "/toolCall",
         cwd: "/workspacePaths/0",
+        session: "/conversationId",
+        output: Some("/result"),
         encoded: false,
         command: "CommandLine",
         path: &[],
@@ -803,8 +991,15 @@ static ANTIGRAVITY: Harness = Harness {
     },
     capabilities: Capabilities {
         // No input-rewrite field is documented on any of the five decisions.
-        rewrite: false,
-        context: ContextAt::None,
+        rewrite: AS_DENY,
+        context: Support::No,
+        skill: Support::No,
+        redact: Support::Yes,
+        stop: Support::Yes,
+        // No event of its own: the closest is asked before every model call and
+        // can only end the turn as an error.
+        prompt: Support::NotYet,
+        grants: Support::No,
     },
     vocabulary: Vocabulary {
         shell: "run_command",
@@ -813,7 +1008,7 @@ static ANTIGRAVITY: Harness = Harness {
         write: Some("write_to_file"),
         search: Some("grep_search"),
     },
-    response: Response::Gemini,
+    response: Response::Antigravity,
 };
 
 /// The Grok Build CLI, registered in `~/.grok/hooks/`. Grok Build's desktop app
@@ -825,11 +1020,14 @@ static ANTIGRAVITY: Harness = Harness {
 /// hooks; the camelCase pair is the one Grok documents as its own.
 static GROK: Harness = Harness {
     agent: Agent::Grok,
+    registration: "`~/.grok/hooks/*.json` or `.grok/hooks/*.json`",
     ingest: Ingest {
         tools: GROK_TOOLS,
         name: "/toolName",
         input: "/toolInput",
         cwd: "/cwd",
+        session: "/sessionId",
+        output: None,
         encoded: false,
         command: "command",
         // `read_file` says `target_file` where the edit and write tools say
@@ -838,8 +1036,13 @@ static GROK: Harness = Harness {
         command_in: None,
     },
     capabilities: Capabilities {
-        rewrite: true,
-        context: ContextAt::Pre,
+        rewrite: Support::Yes,
+        context: Support::Yes,
+        skill: Support::No,
+        redact: Support::Unknown,
+        stop: Support::Unknown,
+        prompt: Support::NotYet,
+        grants: Support::No,
     },
     vocabulary: Vocabulary {
         shell: "Shell",
@@ -859,11 +1062,14 @@ static GROK: Harness = Harness {
 /// translating them, which is what keeps the mapping in one language.
 static OPENCODE: Harness = Harness {
     agent: Agent::Opencode,
+    registration: "`.opencode/plugins/steer.js`, written by `steer init`",
     ingest: Ingest {
         tools: OPENCODE_TOOLS,
         name: "/tool",
         input: "/args",
         cwd: "/cwd",
+        session: "/session_id",
+        output: None,
         encoded: false,
         command: "command",
         path: &["filePath"],
@@ -872,10 +1078,15 @@ static OPENCODE: Harness = Harness {
     capabilities: Capabilities {
         // The shim assigns into the arguments object OpenCode passes on to the
         // tool, so an edited command runs.
-        rewrite: true,
+        rewrite: Support::Yes,
         // `tool.execute.before` has no field for a note, and the after-hook
         // that could carry one runs too late to be a `context` rule.
-        context: ContextAt::None,
+        context: Support::No,
+        skill: Support::No,
+        redact: Support::NotYet,
+        stop: Support::Unknown,
+        prompt: Support::No,
+        grants: Support::No,
     },
     vocabulary: Vocabulary {
         shell: "bash",
@@ -893,19 +1104,27 @@ static OPENCODE: Harness = Harness {
 /// gate on `path`, never on a file's contents.
 static PI: Harness = Harness {
     agent: Agent::Pi,
+    registration: "`.pi/extensions/steer.ts`, written by `steer init`",
     ingest: Ingest {
         tools: PI_TOOLS,
         name: "/toolName",
         input: "/input",
         cwd: "/cwd",
+        session: "/session_id",
+        output: None,
         encoded: false,
         command: "command",
         path: &["path"],
         command_in: None,
     },
     capabilities: Capabilities {
-        rewrite: true,
-        context: ContextAt::None,
+        rewrite: Support::Yes,
+        context: Support::No,
+        skill: Support::No,
+        redact: Support::NotYet,
+        stop: Support::NotYet,
+        prompt: Support::NotYet,
+        grants: Support::No,
     },
     vocabulary: Vocabulary {
         shell: "bash",
@@ -923,19 +1142,27 @@ static PI: Harness = Harness {
 /// may never do.
 static AMP: Harness = Harness {
     agent: Agent::Amp,
+    registration: "`.amp/plugins/steer.js`, written by `steer init`",
     ingest: Ingest {
         tools: AMP_TOOLS,
         name: "/tool",
         input: "/input",
         cwd: "/cwd",
+        session: "/session_id",
+        output: None,
         encoded: false,
         command: "cmd",
         path: &["path"],
         command_in: None,
     },
     capabilities: Capabilities {
-        rewrite: true,
-        context: ContextAt::None,
+        rewrite: Support::Yes,
+        context: Support::No,
+        skill: Support::No,
+        redact: Support::NotYet,
+        stop: Support::NotYet,
+        prompt: Support::No,
+        grants: Support::No,
     },
     vocabulary: Vocabulary {
         shell: "Bash",
@@ -1059,6 +1286,13 @@ impl Ingest {
             .map(PathBuf::from)
     }
 
+    pub fn session_id(&self, payload: &Value) -> Option<String> {
+        payload
+            .pointer(self.session)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    }
+
     /// The tool input in the harness's own field names. A payload without one
     /// reads as empty rather than as an error: the rules then match nothing and
     /// the call goes through.
@@ -1135,6 +1369,10 @@ pub struct Answer {
 }
 
 impl Answer {
+    pub fn silent() -> Answer {
+        Answer::stdout(None)
+    }
+
     fn stdout(body: Option<String>) -> Answer {
         Answer {
             stdout: body,
@@ -1156,7 +1394,19 @@ impl Harness {
         decision: &Decision,
         note: Option<&str>,
     ) -> Answer {
-        let verdict = self.verdict(tool_input, decision);
+        match event {
+            Event::Stop => return self.render_stop(decision, note),
+            Event::UserPromptSubmit | Event::UserPromptExpansion => {
+                return self.render_prompt(event, decision, note)
+            }
+            Event::PostToolUse => {
+                if let Some(output) = &decision.updated_output {
+                    return self.render_output(output, decision, note);
+                }
+            }
+            Event::PreToolUse | Event::PreSkillShellCommand | Event::PostToolUseFailure => {}
+        }
+        let verdict = self.verdict(event, tool_input, decision);
         match self.response {
             Response::Claude => {
                 let mut fields = Map::new();
@@ -1205,7 +1455,7 @@ impl Harness {
                 append(&mut fields, "additionalContext", note.unwrap_or_default());
                 Answer::stdout(body(fields))
             }
-            Response::Gemini => {
+            Response::Gemini | Response::Antigravity => {
                 let mut fields = Map::new();
                 match verdict {
                     Verdict::Deny(reason) => {
@@ -1363,22 +1613,141 @@ impl Harness {
         }
     }
 
-    fn verdict(&self, tool_input: &Value, decision: &Decision) -> Verdict {
+    /// Sends the agent back to work with the reason, on the harnesses whose
+    /// capabilities say they listen.
+    fn render_stop(&self, decision: &Decision, note: Option<&str>) -> Answer {
+        let mut fields = Map::new();
+        if decision.outcome == Outcome::Deny {
+            let reason = json!(decision.message);
+            match self.response {
+                Response::Cursor => {
+                    fields.insert("followup_message".into(), reason);
+                }
+                _ => {
+                    let word = match self.response {
+                        Response::Gemini => "deny",
+                        Response::Antigravity => "continue",
+                        _ => "block",
+                    };
+                    fields.insert("decision".into(), json!(word));
+                    fields.insert("reason".into(), reason);
+                }
+            }
+        }
+        append(&mut fields, "systemMessage", note.unwrap_or_default());
+        Answer::stdout(body(fields))
+    }
+
+    /// The reason goes to the person, who has to change the prompt. The model
+    /// never sees either.
+    fn render_prompt(&self, event: Event, decision: &Decision, note: Option<&str>) -> Answer {
+        let mut fields = Map::new();
+        if decision.outcome == Outcome::Deny {
+            let reason = json!(decision.message);
+            match self.response {
+                Response::Cursor => {
+                    fields.insert("continue".into(), json!(false));
+                    fields.insert("user_message".into(), reason);
+                }
+                Response::Gemini => {
+                    fields.insert("decision".into(), json!("deny"));
+                    fields.insert("reason".into(), reason);
+                }
+                _ => {
+                    fields.insert("decision".into(), json!("block"));
+                    fields.insert("reason".into(), reason);
+                }
+            }
+            // Claude Code repeats a refused prompt under the reason, which here
+            // is the text that was refused for what it holds.
+            if self.agent == Agent::Claude && event == Event::UserPromptSubmit {
+                fields.insert(
+                    "hookSpecificOutput".into(),
+                    json!({ "hookEventName": event.as_str(), "suppressOriginalPrompt": true }),
+                );
+            }
+        }
+        append(&mut fields, "systemMessage", note.unwrap_or_default());
+        Answer::stdout(body(fields))
+    }
+
+    fn render_output(&self, output: &Value, decision: &Decision, note: Option<&str>) -> Answer {
+        let mut fields = Map::new();
+        // A harness that takes no edited output takes a reason in its place, so
+        // the redacted text goes there.
+        if self.capabilities.redact != Support::Yes {
+            let word = match self.response {
+                Response::Gemini => "deny",
+                _ => "block",
+            };
+            fields.insert("decision".into(), json!(word));
+            fields.insert("reason".into(), json!(strings(output).join("\n")));
+            if !decision.message.is_empty() {
+                fields.insert(
+                    "hookSpecificOutput".into(),
+                    json!({
+                        "hookEventName": Event::PostToolUse.as_str(),
+                        "additionalContext": decision.message,
+                    }),
+                );
+            }
+            append(&mut fields, "systemMessage", note.unwrap_or_default());
+            return Answer::stdout(body(fields));
+        }
+        match self.response {
+            Response::Copilot => {
+                fields.insert("modifiedResult".into(), output.clone());
+            }
+            Response::Antigravity => {
+                fields.insert("overwriteResult".into(), output.clone());
+            }
+            _ => {
+                let mut nested = Map::new();
+                nested.insert("hookEventName".into(), json!(Event::PostToolUse.as_str()));
+                // Qwen Code takes the half the model reads, and withholds the
+                // whole output from it when handed anything else.
+                let replacement = match self.agent {
+                    Agent::Qwen => json!({ "llmContent": output.get("llmContent") }),
+                    _ => output.clone(),
+                };
+                nested.insert("updatedToolOutput".into(), replacement);
+                append(&mut nested, "additionalContext", &decision.message);
+                fields.insert("hookSpecificOutput".into(), Value::Object(nested));
+            }
+        }
+        append(&mut fields, "systemMessage", note.unwrap_or_default());
+        Answer::stdout(body(fields))
+    }
+
+    /// The rule leads the reason under Claude Code, whose plugin reads it back to
+    /// tell steer's denies from any other error. It shares the first line with
+    /// the reason, because that line is all a folded row shows.
+    fn signed(&self, decision: &Decision, reason: &str) -> String {
+        match self.agent {
+            Agent::Claude => format!("steer: {}: {reason}", decision.fired.join(", ")),
+            _ => reason.to_string(),
+        }
+    }
+
+    fn verdict(&self, event: Event, tool_input: &Value, decision: &Decision) -> Verdict {
         match decision.outcome {
-            Outcome::Allow => Verdict::Silent,
-            Outcome::Deny => Verdict::Deny(decision.message.clone()),
+            Outcome::Allow | Outcome::Redact => Verdict::Silent,
+            Outcome::Deny => Verdict::Deny(self.signed(decision, &decision.message)),
             Outcome::Context => Verdict::Context(decision.message.clone()),
             Outcome::Rewrite => {
                 let Some(command) = decision.updated_command.clone() else {
                     return Verdict::Silent;
                 };
-                if !self.capabilities.rewrite {
+                // A skill's command can be refused and never edited, whatever the
+                // harness allows for a tool call.
+                if self.capabilities.rewrite != Support::Yes || event == Event::PreSkillShellCommand
+                {
                     let guidance = format!("Run this instead:\n\n  {command}");
                     let reason = match decision.message.is_empty() {
                         true => guidance,
                         false => format!("{}\n\n{guidance}", decision.message),
                     };
-                    return Verdict::Deny(reason);
+                    return Verdict::Deny(self.signed(decision, &reason));
                 }
                 let mut input = tool_input.clone();
                 if !self.ingest.splice(&mut input, &command) {
@@ -1427,6 +1796,8 @@ mod tests {
             name: "/toolName",
             input: "/toolArgs",
             cwd: "/cwd",
+            session: "/sessionId",
+            output: None,
             encoded: true,
             command: "command",
             path: &[],
@@ -1449,6 +1820,8 @@ mod tests {
             name: "/toolCall/name",
             input: "/toolCall",
             cwd: "/workspacePaths/0",
+            session: "/conversationId",
+            output: None,
             encoded: false,
             command: "CommandLine",
             path: &[],

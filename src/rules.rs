@@ -23,10 +23,10 @@ mod rewrite;
 mod spec;
 mod trace;
 
-pub use compile::Rule;
+pub use compile::{Rule, REDACTED};
 pub use document::in_workspace;
 pub use rewrite::on_path;
-pub use spec::{Action, MatchBlock, Message, Outcome, Predicate, RuleSpec, TestSpec};
+pub use spec::{Action, MatchBlock, Message, Moment, Outcome, Predicate, RuleSpec, TestSpec};
 pub use trace::{trace, trace_at, Checked, Trace};
 
 use crate::shell;
@@ -36,21 +36,81 @@ use rewrite::splice;
 use serde_json::{json, Value};
 use std::path::Path;
 
+#[derive(Default)]
 pub struct Decision {
     pub outcome: Outcome,
     pub message: String,
     /// Present only for a rewrite, as the replacement `command`.
     pub updated_command: Option<String>,
+    /// Present only for a redaction, as the tool's response with the matches
+    /// blanked out.
+    pub updated_output: Option<Value>,
     /// Names of the rules that produced the decision, strongest action first.
     pub fired: Vec<String>,
     /// Rules that matched but were held back, with why, for `steer check`.
     pub skipped: Vec<(String, String)>,
+    /// Rules that would have fired had the user not lifted them.
+    pub granted: Vec<String>,
 }
 
-/// Evaluates every rule and lets the most restrictive action decide. File order
-/// carries no meaning, so a repo overlay can never weaken a global deny.
-pub fn evaluate(
+/// The `stop` rules a call moves: the ones it gives something to check before it
+/// runs, and the ones it checked after. A check that was only asked for proves
+/// nothing, since the person can still refuse it.
+pub fn moved<'a>(
+    rules: impl IntoIterator<Item = &'a Rule>,
+    moment: Moment,
+    tool_name: &str,
+    tool_input: &Value,
+    cwd: Option<&Path>,
+) -> Vec<&'a str> {
+    let (_, doc) = document(tool_name, tool_input, cwd);
+    rules
+        .into_iter()
+        .filter(|rule| rule.spec.hears(Moment::Stop))
+        .filter(|rule| match moment {
+            Moment::PreTool => rule.matches(&doc),
+            Moment::PostTool => rule.settles(&doc),
+            _ => false,
+        })
+        .map(|rule| rule.spec.name.as_str())
+        .collect()
+}
+
+/// `output` with everything the matching redact rules look for blanked out.
+pub fn redact(
     rules: &[Rule],
+    tool_name: &str,
+    tool_input: &Value,
+    cwd: Option<&Path>,
+    output: &Value,
+) -> Value {
+    let (_, doc) = document(tool_name, tool_input, cwd);
+    let mut redacted = output.clone();
+    for rule in rules.iter().filter(|rule| rule.applies_to(&doc)) {
+        if matches!(rule.spec.action, Action::Redact {}) {
+            rule.redact(&doc, &mut redacted);
+        }
+    }
+    redacted
+}
+
+/// Every string in a tool's response, which is what an `output` condition
+/// reads. No two tools agree on where the text sits, so none is asked.
+pub fn strings(value: &Value) -> Vec<&str> {
+    match value {
+        Value::String(text) => vec![text],
+        Value::Array(items) => items.iter().flat_map(strings).collect(),
+        Value::Object(fields) => fields.values().flat_map(strings).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Evaluates every rule asked at this moment and lets the most restrictive
+/// action decide. File order carries no meaning, so a repo overlay can never
+/// weaken a global deny.
+pub fn evaluate<'a>(
+    rules: impl IntoIterator<Item = &'a Rule>,
+    moment: Moment,
     tool_name: &str,
     tool_input: &Value,
     cwd: Option<&Path>,
@@ -65,7 +125,7 @@ pub fn evaluate(
     let mut fired: Vec<&Rule> = Vec::new();
     let mut skipped = Vec::new();
 
-    for rule in rules {
+    for rule in rules.into_iter().filter(|rule| rule.spec.hears(moment)) {
         if !rule.matches(&doc) {
             continue;
         }
@@ -121,11 +181,8 @@ pub fn evaluate(
 
     if fired.is_empty() {
         return Decision {
-            outcome: Outcome::Allow,
-            message: String::new(),
-            updated_command: None,
-            fired: Vec::new(),
             skipped,
+            ..Decision::default()
         };
     }
 
@@ -183,5 +240,6 @@ pub fn evaluate(
         updated_command,
         fired: fired.iter().map(|r| r.spec.name.clone()).collect(),
         skipped,
+        ..Decision::default()
     }
 }

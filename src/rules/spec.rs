@@ -6,7 +6,7 @@
 // decides anything — a spec is what a rule says about itself, and the engine
 // compiles it before asking it a question.
 
-use crate::harness;
+use crate::harness::{self, Support};
 use crate::Agent;
 use clap::ValueEnum;
 use serde::{Deserialize, Deserializer};
@@ -32,11 +32,55 @@ pub struct RuleSpec {
     /// listing the harnesses instead makes every new harness a rule edit.
     #[serde(default)]
     pub requires: Vec<String>,
+    /// When the rule is asked. Absent means before the call, or after it for a
+    /// rule that matches on output.
+    #[serde(default)]
+    pub events: Option<Vec<Moment>>,
     #[serde(rename = "match", default)]
     pub blocks: Vec<MatchBlock>,
+    /// The calls that settle a `stop` rule once `match` has armed it.
+    #[serde(default)]
+    pub until: Vec<MatchBlock>,
     pub action: Action,
     #[serde(default)]
     pub test: TestSpec,
+}
+
+/// A point in a session where a rule can be asked, under steer's own name for
+/// it: harnesses call the same moment `Stop`, `AfterAgent` and `agentStop`.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Moment {
+    PreTool,
+    /// A command a skill runs as it loads. Not part of `pre-tool`, because
+    /// whoever wrote the skill cannot follow guidance about tools.
+    Skill,
+    PostTool,
+    Stop,
+    Prompt,
+}
+
+impl Moment {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Moment::PreTool => "pre-tool",
+            Moment::Skill => "skill",
+            Moment::PostTool => "post-tool",
+            Moment::Stop => "stop",
+            Moment::Prompt => "prompt",
+        }
+    }
+
+    /// The actions that mean something here. A call that already ran cannot be
+    /// refused, and a prompt has no command to rewrite.
+    pub(super) fn takes(&self) -> &'static [Outcome] {
+        match self {
+            Moment::PreTool => &[Outcome::Deny, Outcome::Rewrite, Outcome::Context],
+            Moment::Skill => &[Outcome::Deny, Outcome::Rewrite],
+            Moment::PostTool => &[Outcome::Context, Outcome::Redact],
+            Moment::Stop | Moment::Prompt => &[Outcome::Deny],
+        }
+    }
 }
 
 /// What a rule claims about itself, checked by `validate` and read by nothing
@@ -86,12 +130,61 @@ impl RuleSpec {
         if !self.action.message().covers(agent) {
             return Some("the message says nothing to it".into());
         }
-        if matches!(self.action, Action::Context { .. })
-            && harness.capabilities.context == harness::ContextAt::None
-        {
-            return Some("it takes no context before a call".into());
+        let capabilities = &harness.capabilities;
+        let mut missing = None;
+        for moment in self.moments() {
+            let (support, hook) = match (moment, &self.action) {
+                (_, Action::Context { .. }) => {
+                    if !capabilities.context.works() {
+                        return Some("it takes no context before a call".into());
+                    }
+                    if self.reads_output() && harness.ingest.output.is_none() {
+                        return Some("steer gets no tool output from it".into());
+                    }
+                    return None;
+                }
+                (Moment::PreTool, _) => return None,
+                (Moment::Skill, _) => (capabilities.skill, "skill"),
+                (Moment::PostTool, _) => (capabilities.redact, "output"),
+                (Moment::Stop, _) => (capabilities.stop, "stop"),
+                (Moment::Prompt, _) => (capabilities.prompt, "prompt"),
+            };
+            if support.works() {
+                return None;
+            }
+            missing.get_or_insert_with(|| match support {
+                Support::NotYet => format!("steer does not use its {hook} hook yet"),
+                Support::Unknown => format!("its {hook} hook is undocumented"),
+                _ => format!("it has no {hook} hook"),
+            });
         }
-        None
+        missing
+    }
+
+    pub fn moments(&self) -> &[Moment] {
+        match (&self.events, &self.action) {
+            (Some(events), _) => events,
+            // Output exists only once the call has run.
+            (None, Action::Redact {}) => &[Moment::PostTool],
+            (None, _) if self.reads_output() => &[Moment::PostTool],
+            (None, _) => &[Moment::PreTool],
+        }
+    }
+
+    pub fn hears(&self, moment: Moment) -> bool {
+        self.moments().contains(&moment)
+    }
+
+    /// Whether the rule matches on what a tool returned, which is also what its
+    /// examples then hold.
+    pub fn reads_output(&self) -> bool {
+        self.blocks
+            .iter()
+            .any(|block| block.conditions.contains_key("output"))
+    }
+
+    fn all_blocks(&self) -> impl Iterator<Item = &MatchBlock> {
+        self.blocks.iter().chain(&self.until)
     }
 
     /// The first name in this rule that no payload can carry, because ingest
@@ -103,15 +196,13 @@ impl RuleSpec {
     /// rather than killing it.
     pub fn dead_gate(&self) -> Option<(&str, &'static str)> {
         let tools = self.tool.iter().chain(
-            self.blocks
-                .iter()
+            self.all_blocks()
                 .filter_map(|block| block.conditions.get("tool_name"))
                 .filter_map(|predicate| predicate.any_of.as_ref())
                 .flatten(),
         );
         let fields = self
-            .blocks
-            .iter()
+            .all_blocks()
             .flat_map(|block| &block.conditions)
             .filter(|(_, predicate)| predicate.asserts())
             .map(|(field, _)| field);
@@ -318,7 +409,12 @@ pub enum Action {
     Context {
         message: Message,
     },
+    /// Blanks out what the rule's `output` patterns match. Nothing to say: the
+    /// placeholder left in the output is the message.
+    Redact {},
 }
+
+static SILENT: Message = Message::Every(String::new());
 
 impl Action {
     pub fn outcome(&self) -> Outcome {
@@ -326,6 +422,7 @@ impl Action {
             Action::Deny { .. } => Outcome::Deny,
             Action::Rewrite { .. } => Outcome::Rewrite,
             Action::Context { .. } => Outcome::Context,
+            Action::Redact {} => Outcome::Redact,
         }
     }
 
@@ -333,14 +430,17 @@ impl Action {
         match self {
             Action::Deny { message } | Action::Context { message } => message,
             Action::Rewrite { message, .. } => message,
+            Action::Redact {} => &SILENT,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Outcome {
+    #[default]
     Allow,
     Context,
+    Redact,
     Rewrite,
     Deny,
 }
@@ -349,6 +449,7 @@ impl Outcome {
     pub fn as_str(&self) -> &'static str {
         match self {
             Outcome::Allow => "allow",
+            Outcome::Redact => "redact",
             Outcome::Context => "context",
             Outcome::Rewrite => "rewrite",
             Outcome::Deny => "deny",

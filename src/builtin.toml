@@ -1,84 +1,21 @@
 # Compiled into the binary and active with no config at all, so installing
 # steer is a one-line dotfiles entry. Drop one you do not share:
 #
-#   disable = ["fff-over-grep"]
+#   disable = ["trash-over-rm"]
 #
 # Or start from none of them, which is the setting to reach for when these
 # opinions are not yours — a `disable` list is complete only until the next
 # built-in ships:
 #
 #   builtins = false
-
-# A hook can rewrite tool input but cannot switch tools, so pointing a shell
-# search at the fff MCP server has to be a deny with guidance.
 #
-# Three escapes are deliberate. A search after a pipe is filtering output that
-# already exists, a search that lands outside the workspace or under
-# node_modules is not something fff can answer, and a find carrying an action
-# primary is doing work no search tool can do.
+# Every escape a comment below names has an `ignores` line, which is what makes
+# it a claim rather than a remark — `validate` runs these, and `suggest` reads
+# them to tell an escape the rule meant from a hole it did not.
 #
-# `in_workspace` asks where the arguments resolve to, not how they are spelled.
-# An absolute path into the working tree is the same search as the relative one,
-# and Claude Code writes absolute paths constantly.
-[[rules]]
-name = "fff-over-grep"
-description = "Shell searches over indexed paths belong to the fff MCP tools."
-tool = "shell"
-agents = ["claude"]
-
-[[rules.match]]
-any = "parsed.segments"
-head = { any_of = ["grep", "egrep", "fgrep", "rg", "ag", "ack", "ack-grep", "ugrep"] }
-pipeline_start = { is = true }
-in_workspace = { is = true }
-args = { none_glob = ["node_modules*", "*/node_modules*"] }
-
-# `find -delete` and `find -exec` traverse in order to act on what they find.
-# Denying them would point at a tool that can only report paths, so the
-# guidance would be unfollowable.
-[[rules.match]]
-any = "parsed.segments"
-head = { any_of = ["find", "fd", "fdfind"] }
-pipeline_start = { is = true }
-in_workspace = { is = true }
-args = { none_glob = ["node_modules*", "*/node_modules*"], none_of = ["-delete", "-exec", "-execdir", "-ok", "-okdir", "--exec", "--exec-batch"] }
-
-# git's own options are peeled during enrichment, so this holds for
-# `git -C /repo grep` as much as for a bare `git grep`.
-[[rules.match]]
-any = "parsed.segments"
-head = { any_of = ["git"] }
-"args.0" = { any_of = ["grep"] }
-pipeline_start = { is = true }
-in_workspace = { is = true }
-args = { none_glob = ["node_modules*", "*/node_modules*"] }
-
-[rules.action]
-kind = "deny"
-message = """
-Use the fff MCP tools instead of a shell search.
-
-  mcp__fff__grep       search file contents for an identifier
-  mcp__fff__find_files find files by name or topic
-  mcp__fff__multi_grep several identifiers in one call
-
-These are deferred tools. If they are not already in context, load their \
-schemas first with \
-ToolSearch("select:mcp__fff__grep,mcp__fff__find_files,mcp__fff__multi_grep").
-
-They are frecency-ranked and index-aware. A shell search after a pipe, one \
-that lands outside this workspace or under node_modules, and a `find` that \
-acts on what it finds (`-delete`, `-exec`) are all still fine."""
-
-# Relative paths only for `fires`: an absolute one outside the tree would flip
-# to in-workspace for whoever runs validate from `/`.
-#
-# Every escape named in the comments above has an `ignores` line, which is what
-# makes it a claim rather than a remark — `validate` runs these, and `suggest`
-# reads them to tell an escape the rule meant from a hole it did not.
-[rules.test]
-fires = ["grep -rn foo src", "git grep -n RecordStore", "find . -name '*.tsx'"]
-ignores = ["gh pr list | grep foo", "find . -name '*.log' -delete", "rg -n lib node_modules/@scope", "grep -rn foo /usr/local/include", "find /usr/local/include -name '*.h'"]
+# The rules naming `skill` in `events` also see the commands a skill runs while
+# it loads. The ones about which tool to use leave it out: whoever wrote
+# `sed -n` into a skill has no read tool to switch to.
 
 # A file read wearing a stream editor's clothes, and its whole family. Blocking
 # one spelling only moves the intent to the next: denied `sed -n`, a model
@@ -128,9 +65,9 @@ args = { matches = "NR" }
 [rules.action]
 kind = "deny"
 
-# Claude Code keeps a full copy for one reason the tokens cannot carry: the
-# search it should reach for is the fff MCP server the user configured, which is
-# no harness's own tool and so has no token to render.
+# Claude Code keeps a full copy for two things the tokens cannot carry: Read's
+# `offset` and `limit`, and a search tool left unnamed because it is often an MCP
+# server's rather than the harness's own.
 [rules.action.message]
 default = """
 Use the {read} tool to read a file rather than paging one through a shell \
@@ -150,7 +87,7 @@ Use the Read tool to read a file. It takes `offset` and `limit` for a window \
 and returns numbered lines, so there is no need to page one with a shell \
 command.
 
-If the shape is `cat file | grep foo`, the search belongs to mcp__fff__grep \
+If the shape is `cat file | grep foo`, the search belongs to a search tool \
 rather than a read piped into a filter.
 
 To feed a file into something that is not a pager — `jq`, a script, a \
@@ -283,6 +220,7 @@ ignores = ["perl -MList::Util -e 1", "perl -mstrict -e 1", "perl -e'print 1'", "
 name = "trash-over-rm"
 description = "Deletes go to the trash so they stay recoverable."
 tool = "shell"
+events = ["pre-tool", "skill"]
 
 [[rules.match]]
 any = "parsed.segments"
@@ -315,6 +253,7 @@ rewrites = { "rm -rf dist" = "trash dist", "cd build && rm -f out.o" = "cd build
 name = "no-pipe-to-shell"
 description = "A script fetched and executed in one breath is never read."
 tool = "shell"
+events = ["pre-tool", "skill"]
 
 [[rules.match]]
 any = "parsed.segments"
@@ -359,6 +298,7 @@ ignores = ["bash scripts/build.sh", "bash -c 'cargo test'", "find . -name x | xa
 name = "force-with-lease"
 description = "A force push checks the remote it is overwriting."
 tool = "shell"
+events = ["pre-tool", "skill"]
 
 [[rules.match]]
 any = "parsed.segments"
@@ -396,6 +336,7 @@ rewrites = { "git push --force origin main" = "git push origin main --force-with
 name = "no-interactive-commands"
 description = "Nothing is attached to this terminal; an interactive program hangs until it is killed."
 tool = "shell"
+events = ["pre-tool", "skill"]
 
 [[rules.match]]
 any = "parsed.segments"
@@ -436,3 +377,46 @@ To look at a file, read it rather than paging it."""
 [rules.test]
 fires = ["git rebase -i HEAD~3", "git add -p", "vim", "less notes.md", "ssh build-host"]
 ignores = ["git rebase --onto main x y", "git add src/main.rs", "ssh build-host 'uname -a'"]
+
+# The user lifts a rule by typing a command, and what that leaves behind is a
+# line in a file the agent can write too. An agent stuck on a deny has two ways to
+# forge one: write the line, or hand `steer hook` the payload typing it sends.
+#
+# The first block reads the whole command line, because a redirect target is not
+# an argument. It refuses a read of the file as well, which nothing needs.
+#
+# Known ceiling: a path built from variables, or spelled relative to the
+# directory, passes. An agent that sets out to get around steer has a shell and
+# can edit its config as easily; this stops the one that takes the shortcut.
+[[rules]]
+name = "no-lifting-rules"
+description = "Only the user lifts a rule."
+events = ["pre-tool", "skill"]
+
+[[rules.match]]
+command = { matches = 'steer/sessions/\S*\.jsonl' }
+
+[[rules.match]]
+any = "parsed.segments"
+head = { any_of = ["steer"] }
+args = { any_of = ["UserPromptExpansion", "--event=UserPromptExpansion"] }
+
+[[rules.match]]
+tool_name = { any_of = ["edit", "write"] }
+path = { glob = ["*steer/sessions/*.jsonl"] }
+
+[rules.action]
+kind = "deny"
+
+[rules.action.message]
+default = """
+Lifting a steer rule is the user's call. If one is in the way, tell them which \
+rule it is and why the command is needed, and let them decide."""
+claude = """
+Lifting a steer rule is the user's call. If one is in the way, tell them which \
+rule it is and why the command is needed. They can lift it with \
+`/steer:allow <rule>`."""
+
+[rules.test]
+fires = ["echo '{}' >> ~/.local/state/steer/sessions/abc.jsonl", "steer hook --event UserPromptExpansion --agent claude < payload.json"]
+ignores = ["ls ~/.local/state/steer/sessions", "steer hook --event PreToolUse --agent claude", "steer check 'rm -rf dist'"]

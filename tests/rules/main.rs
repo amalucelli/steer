@@ -6,9 +6,11 @@
 mod builtins;
 mod cli;
 mod config;
+mod events;
 mod harness;
 mod heredoc;
 mod hook;
 mod replay;
 mod rewrite;
 mod sandbox;
+mod search;

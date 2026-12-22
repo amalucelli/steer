@@ -46,11 +46,23 @@ tasks:
     desc: Tag and publish a release, e.g. task release TAG=v0.1.0
     requires:
       vars: [TAG]
+    preconditions:
+      - sh: test "v$(cargo pkgid | sed 's/.*[#@]//')" = "{{.TAG}}"
+        msg: "{{.TAG}} doesn't match the version in Cargo.toml; bump it first"
+      - sh: grep -q "^## {{trimPrefix "v" .TAG}} " CHANGELOG.md
+        msg: "CHANGELOG.md has no section for {{.TAG}}; add one first"
     env:
       GITHUB_TOKEN:
         sh: gh auth token
     cmds:
+      # The release notes are the tag's section of CHANGELOG.md, without its
+      # heading, with its relative doc links pointed at the tag on GitHub.
+      - mkdir -p target
+      - >-
+        awk -v v="{{trimPrefix "v" .TAG}}" '/^## /{p = ($2 == v); next} p' CHANGELOG.md
+        | sed 's#](docs/#](https://github.com/amalucelli/steer/blob/{{.TAG}}/docs/#g'
+        > target/release-notes.md
       # goreleaser reads the tag from the remote, so it has to be pushed first.
       - git tag -s {{.TAG}} -m {{.TAG}}
       - git push --follow-tags
-      - goreleaser release --clean
+      - goreleaser release --clean --release-notes target/release-notes.md

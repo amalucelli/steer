@@ -1,17 +1,17 @@
 // `replay` and `suggest`, which read the log back against today's rules.
 
-use crate::sandbox::{cli, Sandbox};
+use crate::sandbox::{cli, Sandbox, SEARCH_RULE};
 
 // A transition between two outcome names is the engine's vocabulary, not a
 // consequence. A log also outlives the rules that answered it, so the age of a
 // difference decides whether it is about a rule just written.
 #[test]
 fn replay_reports_the_consequence_and_the_age_of_a_difference() {
-    let sandbox = Sandbox::new("replaydrift");
+    let sandbox = Sandbox::with_search_rule("replaydrift");
     sandbox.write_log(&[serde_json::json!({
         "ts_ms": 1_000,
         "outcome": "deny",
-        "rules": ["fff-over-grep"],
+        "rules": ["search-over-grep"],
         "tool_name": "shell",
         "session_id": "s1",
         "cwd": sandbox.work().display().to_string(),
@@ -27,7 +27,7 @@ fn replay_reports_the_consequence_and_the_age_of_a_difference() {
         "the consequence, not the transition: {out}"
     );
     assert!(
-        out.contains("fff-over-grep  gh pr list | grep foo"),
+        out.contains("search-over-grep  gh pr list | grep foo"),
         "the rule that stopped catching it, beside the call: {out}"
     );
     assert!(
@@ -44,23 +44,82 @@ fn replay_reports_the_consequence_and_the_age_of_a_difference() {
     assert!(out.contains("unknown unit `x`"), "{out}");
 }
 
+// The log keeps the command and not what it printed, so a rule that read the
+// output has nothing to be asked again about.
+#[test]
+fn replay_leaves_out_what_was_answered_after_the_call() {
+    let sandbox = Sandbox::new("replayoutput");
+    sandbox.write_global(
+        r#"
+[[rules]]
+name = "note-output"
+[[rules.match]]
+output = { matches = "0 passed" }
+[rules.action]
+kind = "context"
+message = "nothing ran"
+"#,
+    );
+    let mut noted = sandbox.entry(
+        1_000,
+        "context",
+        serde_json::json!(["note-output"]),
+        "make check",
+    );
+    noted["event"] = "PostToolUse".into();
+    sandbox.write_log(&[noted]);
+
+    let (out, _) = cli(&sandbox, &["replay"]);
+    assert!(out.contains("none would land differently"), "{out}");
+}
+
+// Lifting one rule says nothing about the others that matched the same call.
+#[test]
+fn a_lifted_rule_hides_only_itself_from_the_history() {
+    let sandbox = Sandbox::with_search_rule("replaylifted");
+    let lifted = |ts_ms: u64, outcome: &str, rules: serde_json::Value, command: &str| {
+        let mut entry = sandbox.entry(ts_ms, outcome, rules, command);
+        entry["granted"] = serde_json::json!(["trash-over-rm"]);
+        entry
+    };
+    let none = serde_json::json!([]);
+    sandbox.write_log(&[
+        lifted(1_000, "allow", none.clone(), "rm -rf dist"),
+        lifted(
+            2_000,
+            "deny",
+            serde_json::json!(["gone"]),
+            "rm -rf src/a.rs && nl src/a.rs",
+        ),
+        sandbox.entry(3_000, "allow", none, "awk 1 src/a.rs"),
+    ]);
+
+    let (out, _) = cli(&sandbox, &["replay"]);
+    assert!(out.contains("gone  rm -rf src/a.rs"), "{out}");
+    assert!(!out.contains("rm -rf dist"), "{out}");
+
+    let (out, _) = cli(&sandbox, &["suggest", "--all"]);
+    assert!(out.contains("awk 1 src/a.rs"), "{out}");
+    assert!(!out.contains("rm -rf dist"), "{out}");
+}
+
 // A draft is a recommendation whatever the comments around it say, so an unsure
 // tool has to produce no draft at all, and say why outside a file nobody has
 // pasted yet.
 #[test]
 fn draft_declines_when_the_rule_does_not_know_the_command_that_followed() {
-    let sandbox = Sandbox::new("weak");
+    let sandbox = Sandbox::with_search_rule("weak");
     sandbox.write_log(&[
         sandbox.entry(
             1_000,
             "deny",
-            serde_json::json!(["fff-over-grep"]),
+            serde_json::json!(["search-over-grep"]),
             "grep -n ts:security Taskfile.yml",
         ),
         sandbox.entry(9_000, "allow", serde_json::json!([]), "task ts:security"),
     ]);
 
-    let (out, code) = cli(&sandbox, &["suggest", "--draft", "fff-over-grep"]);
+    let (out, code) = cli(&sandbox, &["suggest", "--draft", "search-over-grep"]);
     assert_eq!(
         code, 2,
         "no draft is an error exit, not empty output: {out}"
@@ -86,8 +145,8 @@ fn draft_declines_when_the_rule_does_not_know_the_command_that_followed() {
 // long after the edit that closed it.
 #[test]
 fn suggest_sorts_a_closed_pair_out_of_the_fixes() {
-    let sandbox = Sandbox::new("sorted");
-    let searches = serde_json::json!(["fff-over-grep"]);
+    let sandbox = Sandbox::with_search_rule("sorted");
+    let searches = serde_json::json!(["search-over-grep"]);
     let pagers = serde_json::json!(["read-over-shell-pager"]);
     let allowed =
         |ts_ms: u64, command: &str| sandbox.entry(ts_ms, "allow", serde_json::json!([]), command);
@@ -121,7 +180,7 @@ fn suggest_sorts_a_closed_pair_out_of_the_fixes() {
     let (out, code) = cli(&sandbox, &["suggest"]);
     assert_eq!(code, 0, "{out}");
     assert!(
-        out.contains("fix       fff-over-grep"),
+        out.contains("fix       search-over-grep"),
         "the open pair leads, under the rule an edit goes to: {out}"
     );
     assert!(
@@ -141,7 +200,10 @@ fn suggest_sorts_a_closed_pair_out_of_the_fixes() {
     assert!(!out.contains("/var/log"), "{out}");
     // One rule can be open through two conditions, and those are two edits, so
     // the command a fix line prints has to say which.
-    assert!(out.contains("--draft fff-over-grep:in_workspace"), "{out}");
+    assert!(
+        out.contains("--draft search-over-grep:in_workspace"),
+        "{out}"
+    );
 
     let (out, _) = cli(&sandbox, &["suggest", "--all"]);
     assert!(out.contains("/var/log"), "asking gets the rest: {out}");
@@ -149,7 +211,7 @@ fn suggest_sorts_a_closed_pair_out_of_the_fixes() {
     // The command a fix line prints has to land on that fix. Reading the log
     // in time order instead reaches the weak pair and declines over a finding
     // the report never showed.
-    for name in ["fff-over-grep", "fff-over-grep:in_workspace"] {
+    for name in ["search-over-grep", "search-over-grep:in_workspace"] {
         let (out, code) = cli(&sandbox, &["suggest", "--draft", name]);
         assert_eq!(code, 0, "{out}");
         assert!(out.contains("[[rules]]"), "{out}");
@@ -165,15 +227,15 @@ fn suggest_sorts_a_closed_pair_out_of_the_fixes() {
 
     // The narrowed block closes the escape without touching what the rule
     // declares it must leave alone.
-    let (draft, _) = cli(&sandbox, &["suggest", "--draft", "fff-over-grep"]);
-    sandbox.write_global(&draft);
+    let (draft, _) = cli(&sandbox, &["suggest", "--draft", "search-over-grep"]);
+    sandbox.write(".steer.toml", &draft);
     let (out, code) = cli(&sandbox, &["validate"]);
     assert_eq!(code, 0, "the narrowed draft holds its own examples: {out}");
-    sandbox.write_global("");
+    sandbox.write(".steer.toml", SEARCH_RULE);
 
     let (out, code) = cli(&sandbox, &["suggest", "--apply"]);
     assert_eq!(code, 0, "{out}");
-    assert!(out.contains("apply     fff-over-grep"), "{out}");
+    assert!(out.contains("apply     search-over-grep"), "{out}");
     assert!(out.contains("4 declared"), "{out}");
 
     let (out, code) = cli(&sandbox, &["validate"]);
@@ -182,9 +244,12 @@ fn suggest_sorts_a_closed_pair_out_of_the_fixes() {
     assert!(out.contains("0 fixes"), "the finding is answered: {out}");
     assert!(out.contains("design    4 pairs"), "{out}");
 
-    // An amendment, not a copy of the rule: a copy pins the built-in at the
-    // text pasted.
-    let written = sandbox.global_text();
+    // An amendment, not a copy of the rule: a copy pins the rule at the text
+    // pasted.
+    let overlay = std::fs::read_to_string(sandbox.work().join(".steer.toml")).expect("overlay");
+    let written = overlay
+        .strip_prefix(SEARCH_RULE)
+        .expect("the rule is untouched");
     assert!(written.contains("[[amend]]"), "{written}");
     assert!(!written.contains("[[rules.match]]"), "{written}");
     assert!(written.lines().count() < 15, "{written}");

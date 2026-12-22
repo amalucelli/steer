@@ -8,6 +8,7 @@
 // column alignment, `render` for spelling a rule back the way its config does.
 
 mod check;
+mod harnesses;
 mod ink;
 mod render;
 mod replay;
@@ -15,6 +16,7 @@ mod suggest;
 mod validate;
 
 pub use check::check;
+pub use harnesses::harnesses;
 pub use replay::replay_cmd;
 pub use suggest::suggest_cmd;
 pub use validate::validate;
@@ -40,12 +42,12 @@ const STYLES: Styles = Styles::styled()
     .placeholder(AnsiColor::Cyan.on_default());
 
 const AFTER_HELP: &str = "Examples:
-  steer check 'grep -rn foo src'
-  steer hook --event PreToolUse < payload.json
+  steer check 'rm -rf dist'
+  steer hook --event PreToolUse --agent claude < payload.json
   steer validate
   steer init --agent opencode
 
-hook detects the harness from the payload when --agent is omitted.
+hook lets every call through with a warning when --agent is omitted.
 check evaluates every rule whatever its harness gate, and takes its command verbatim.";
 
 #[derive(Parser)]
@@ -120,6 +122,15 @@ pub enum Sub {
         /// global config, and any `.steer.toml`
         #[arg(long, value_name = "PATH")]
         config: Option<PathBuf>,
+    },
+    /// What steer can do under each harness it speaks to
+    Harnesses {
+        /// Only this one, with where it is registered
+        #[arg(long)]
+        agent: Option<Agent>,
+        /// The page `docs/harnesses.md` is generated from
+        #[arg(long, conflicts_with = "agent")]
+        markdown: bool,
     },
     /// Write a starter global config, or a harness's plugin file
     Init {

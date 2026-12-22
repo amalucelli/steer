@@ -5,10 +5,10 @@ use crate::sandbox::{cli, decision, is_denied, Sandbox};
 #[test]
 fn a_repo_overlay_disables_an_inherited_rule() {
     let sandbox = Sandbox::new("overlay");
-    assert!(is_denied(&decision(&sandbox, "grep -rn foo src")));
+    assert!(is_denied(&decision(&sandbox, "cat README.md")));
 
-    sandbox.write(".steer.toml", "disable = [\"fff-over-grep\"]\n");
-    assert!(!is_denied(&decision(&sandbox, "grep -rn foo src")));
+    sandbox.write(".steer.toml", "disable = [\"read-over-shell-pager\"]\n");
+    assert!(!is_denied(&decision(&sandbox, "cat README.md")));
 }
 
 #[test]
@@ -34,7 +34,7 @@ message = "use the WebFetch tool"
     assert!(is_denied(&value));
     assert_eq!(
         value.pointer("/hookSpecificOutput/permissionDecisionReason"),
-        Some(&serde_json::json!("use the WebFetch tool"))
+        Some(&serde_json::json!("steer: no-curl: use the WebFetch tool"))
     );
 }
 
@@ -70,7 +70,7 @@ fires = ["psql -h prod"]
         "listed, and said to be off: {out}"
     );
 
-    assert!(!is_denied(&decision(&sandbox, "grep -rn foo src")), "{out}");
+    assert!(!is_denied(&decision(&sandbox, "cat README.md")), "{out}");
     assert!(is_denied(&decision(&sandbox, "psql -h prod")), "{out}");
 }
 
@@ -125,7 +125,7 @@ ignores = ["rake build"]
 
     let (out, code) = cli(&sandbox, &["check", "--config", &path, "ruby script.rb"]);
     assert_eq!(code, 1, "{out}");
-    let (out, code) = cli(&sandbox, &["check", "--config", &path, "grep -rn foo src"]);
+    let (out, code) = cli(&sandbox, &["check", "--config", &path, "cat README.md"]);
     assert_eq!(
         code, 0,
         "gone from the decision, not just the report: {out}"
@@ -133,11 +133,11 @@ ignores = ["rake build"]
 
     // A `disable` is answered by this file alone, so naming an inherited rule
     // is the same unresolved name it has always been.
-    fs::write(&only, format!("disable = [\"fff-over-grep\"]\n{body}")).expect("rewrite config");
+    fs::write(&only, format!("disable = [\"trash-over-rm\"]\n{body}")).expect("rewrite config");
     let (out, code) = cli(&sandbox, &["validate", "--config", &path]);
     assert_eq!(code, 1, "{out}");
     assert!(
-        out.contains("disable names `fff-over-grep`, which no rule defines"),
+        out.contains("disable names `trash-over-rm`, which no rule defines"),
         "{out}"
     );
 

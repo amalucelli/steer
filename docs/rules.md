@@ -23,7 +23,7 @@ ignores = ["curl http://localhost:8080/health", "gh pr list | curl -X POST"]
 ```
 
 **A rule fires when any of its `[[rules.match]]` blocks holds.** Blocks are alternatives — the same
-shape written more than one way. `fff-over-grep` uses three: `grep`-like, `find`-like, `git grep`.
+shape written more than one way. `read-over-shell-pager` uses three: `sed -n`, `cat`-like, `awk`.
 
 **A block holds when every condition in it holds against one binding.** The block above asks whether
 *one* segment has head `curl` *and* starts its pipeline *and* is not pointed at localhost. Without a
@@ -45,9 +45,11 @@ Any tool is matchable through its own input fields, so a rule on `search` matchi
 
 `[rules.test]` is a section, so it goes last or it captures the keys after it.
 
-Examples are shell command lines. A rule gated on another tool cannot declare any — doing so is
-reported as a problem rather than silently passing — so a rule on `read` or `fetch` is compiled and
-checked for bad globs and unknown fields, but nothing proves it fires.
+An example is whatever the rule reads: a tool's output for a rule that matches on `output`, a prompt
+for a `prompt` rule, and a shell command line for the rest. A rule gated on another tool cannot
+declare any — doing so is reported as a problem rather than silently passing — so a rule on `read`
+or `fetch` is compiled and checked for bad globs and unknown fields, but nothing proves it fires.
+Neither can a stop rule.
 
 ## The match document
 
@@ -65,6 +67,9 @@ harness keeps it — Amp's `cmd`, Windsurf's `command_line`, Antigravity's `args
 publish a file-tool schema; the other ten publish none, so nothing is renamed there and a rule
 matching `path` reaches them only if their payload already spells it that way. Guessing the name
 instead would produce a rule that matches nothing and says so nowhere.
+
+Two more fields exist only at some [events](#events). `output` is the text a tool returned, after the
+call, and `prompt` is what the user typed.
 
 A shell payload also gets `parsed.segments`, one entry per pipeline stage with its wrappers peeled:
 
@@ -127,6 +132,10 @@ Segmentation:
 | `deny` | `message` | the call is refused and the message goes to the model as the reason |
 | `rewrite` | `replace_head`, `drop_args`, `add_args`, `message` | the call runs with edited input, or is denied with the new command as the reason where the harness takes none |
 | `context` | `message` | the call runs with the message attached |
+| `redact` | | the model reads the tool's output with the matches blanked out |
+
+The strongest matching action wins: deny, then rewrite, then redact, then context. Under Claude Code
+a deny opens with `steer: <rule>: `, which names the rule to turn off or lift.
 
 There is no `ask`. A hook can rewrite tool *input* but cannot switch tools, so redirecting `grep` to
 a search tool or `sed` to a read tool can only ever be a deny with guidance; `rm` → `trash` is a
@@ -151,6 +160,110 @@ it accepts `updatedInput` only alongside
 `permissionDecision: "allow"`, so there is no way to edit the call and still route it through the
 user. A `context` rule has no weaker form — a note is already the mildest thing steer does — so on a
 harness that takes none it is dropped rather than degraded, and `validate` says which and why.
+
+### Redact
+
+```toml
+[[rules]]
+name = "redact-tokens"
+
+[[rules.match]]
+output = { matches = 'ghp_[A-Za-z0-9]{16,}' }
+
+[rules.action]
+kind = "redact"
+
+[rules.test]
+fires = ["GITHUB_TOKEN=ghp_ABCDEFGHIJKLMNOPQRSTUVWX"]
+```
+
+What each `output` pattern matches becomes `[redacted]`, and the rest of the output is untouched.
+Every block needs an `output` with `matches`, since that is what says which part to blank out.
+
+Only the model's copy changes: the tool has already run, and the harness may keep the original.
+Claude Code cannot replace what a failed call printed, so a token in an error gets through.
+
+Redaction has been tried only in Claude Code. Under another harness, have the agent print a made-up
+token first and check that it reads `[redacted]`. See [harnesses.md](harnesses.md).
+
+## Events
+
+`events` says when a rule is checked. Leave it out and that is before the call, or after it for a
+rule that matches on `output`.
+
+| Event | When | Actions |
+| --- | --- | --- |
+| `pre-tool` | before a tool call | `deny`, `rewrite`, `context` |
+| `skill` | on a shell command a skill runs while it loads | `deny`, `rewrite` |
+| `post-tool` | after a tool call | `context`, `redact` |
+| `prompt` | on a prompt, before the model reads it | `deny` |
+| `stop` | when the agent is about to finish | `deny` |
+
+A rule can name several, as in `events = ["pre-tool", "skill"]`, except that `prompt` and `stop` each
+stand alone. An action that means nothing at an event is reported as a problem.
+
+`skill` is separate because nobody is there to follow the guidance: a skill's commands were written
+by its author, so a rule about picking a better tool would only break the skill. The built-ins that
+guard against harm name it, and the ones about tool routing do not.
+
+A refused prompt never reaches the model, and the message goes to the person who typed it. A
+subagent's report also arrives as a prompt, and is let through.
+
+Each event has to be registered with the harness, and not every harness has all of them. See
+[harnesses.md](harnesses.md).
+
+### Stop rules
+
+A stop rule sends the agent back when it finishes without a step you want:
+
+```toml
+[[rules]]
+name = "check-rust-before-stop"
+events = ["stop"]
+
+[[rules.match]]
+tool_name = { any_of = ["edit", "write"] }
+path = { glob = ["*.rs"] }
+
+[[rules.until]]
+any = "parsed.segments"
+head = { any_of = ["cargo"] }
+"args.0" = { any_of = ["test", "clippy", "check"] }
+
+[rules.action]
+kind = "deny"
+message = "Rust files changed since anything last checked them. Run `cargo test`, then finish."
+```
+
+- A call that `match` describes means there is something to check. One that `[[rules.until]]`
+  describes means it was checked. If the agent stops in between, it gets the message and goes on.
+- It is sent back once per round of edits, so an agent that can't run the check is not stuck. The
+  next edit starts a new round.
+- It knows the check ran, not that it passed. A check you refused permission for did not run.
+- It needs `PreToolUse` and `PostToolUse` registered as well as `Stop`: it sees the edit before the
+  call and the check after it. Where the harness has a separate event for a call that failed, as
+  Claude Code does, register `PostToolUseFailure` too, or a failing check doesn't count.
+
+## The Claude Code plugin
+
+```
+/plugin install steer --marketplace amalucelli/steer
+```
+
+It runs the `steer` on your `PATH`, so install that first. The plugin updates on its own, and says so
+at the start of a session when that `steer` is too old for it. If `steer hook` is already in
+`~/.claude/settings.json`, remove it there, or every call is checked twice.
+
+- It registers every hook steer uses.
+- A denied call is one dim line naming the rule. The model still reads the whole message, and
+  `ctrl+o` shows it to you. Errors that aren't steer's stay as they are.
+- `/steer:allow <rule>` lifts a rule for the rest of the session, subagents included, and Claude
+  retries the call if it was just refused. `/steer:deny <rule>` puts the rule back. Without a rule,
+  either one lists them all and marks the lifted ones.
+- The model can't run these commands, and the built-in `no-lifting-rules` refuses the plain ways to
+  get the same result, such as writing to the session file. That keeps an agent on track, and is no
+  protection from one set on getting around steer: with a shell, it could edit your steer config too.
+- A lifted rule stays lifted when you resume the session. Other sessions aren't affected.
 
 ## Harness gates
 
@@ -180,37 +293,29 @@ harness that takes none it is dropped rather than degraded, and `validate` says 
   shape: harnesses copy each other's envelopes, so a payload that looks like Claude Code's is not
   evidence it is one, and the wrong descriptor is a whole ruleset going quietly wrong.
 - `steer check` takes no harness — it evaluates every rule whatever its `agents` gate says, and
-  prints every copy of a message with its tokens unrendered.
+  prints every copy of a message with its tokens unrendered. The action it reports is the one before
+  the call; a rule that matches the command only at `skill` or `post-tool` is named on its own line.
 
 ## Harnesses
 
-steer speaks to seventeen. What differs between them is where the registration goes, whether the
-harness will accept an edited tool input, and whether it will take a note before the call runs.
-Everything else — the rule language, the match document, the strongest-action-wins resolution — is
-the same everywhere.
+steer speaks to seventeen. [harnesses.md](harnesses.md) has where each one is registered and what
+works there; `steer harnesses` prints the same. What differs is what each harness lets a hook do.
+The rule language, the match document and the strongest-action-wins resolution are the same
+everywhere.
 
-| `--agent` | Registered in | A rewrite | A `context` rule |
-| --- | --- | --- | --- |
-| `claude` | `~/.claude/settings.json` | edits the call | arrives before the call |
-| `codex` | `~/.codex/hooks.json`, a `[hooks]` table in `~/.codex/config.toml`, or `.codex/hooks.json` | denies, carrying the command | arrives before the call |
-| `qwen` | its own `settings.json` | edits the call | arrives before the call |
-| `continue` | Claude Code's settings files, which it reads itself | edits the call | arrives before the call |
-| `junie` | `~/.junie/` | edits the call | arrives before the call |
-| `gemini` | its own `settings.json`, under `BeforeTool` | edits the call | is dropped |
-| `cursor` | `.cursor/hooks.json`, also for the Grok Build desktop app | edits the call | is dropped |
-| `copilot` | `~/.copilot/hooks/` | edits the call | is dropped |
-| `crush` | `crush.json` | edits the call | arrives before the call |
-| `cline` | `.clinerules/hooks/PreToolUse`, an executable rather than a config entry | denies, carrying the command | arrives before the call |
-| `goose` | its own hooks config | denies, carrying the command | is dropped |
-| `windsurf` | its own hooks config, one entry per action | denies, carrying the command | is dropped |
-| `antigravity` | `.agents/hooks.json` or `~/.gemini/config/hooks.json` | denies, carrying the command | is dropped |
-| `grok` | `~/.grok/hooks/*.json` or `.grok/hooks/*.json` | edits the call | arrives before the call |
-| `opencode` | `.opencode/plugins/steer.js`, written by `steer init` | edits the call | is dropped |
-| `pi` | `.pi/extensions/steer.ts`, written by `steer init` | edits the call | is dropped |
-| `amp` | `.amp/plugins/steer.js`, written by `steer init` | edits the call | is dropped |
+Register steer under each of the harness's own event names, passing the one steer uses:
+
+```sh
+steer hook --event PreToolUse --agent gemini    # under BeforeTool
+steer hook --event Stop --agent gemini          # under AfterAgent
+```
+
+`--event` takes `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `UserPromptSubmit` and `Stop`, plus
+`PreSkillShellCommand` and `UserPromptExpansion`, which only Claude Code has. An event steer can't
+answer under a harness gets no answer, and nothing is blocked.
 
 What steer encodes per harness is the payload it sends and the answer it reads; the registration
-paths above are what each harness's own documentation says, and Goose's and Windsurf's are left
+paths there are what each harness's own documentation says, and Goose's and Windsurf's are left
 unnamed because nothing in this repository records them. The last three load a plugin into their own
 process rather than spawning one, so `steer init --agent <name>` writes it and the payload steer
 reads there is the plugin's, forwarded as the harness handed it over.
@@ -276,22 +381,16 @@ named file alone, which is how a rule gets read before it is adopted. `builtins 
 there — nothing loaded them — and a `disable` naming a rule the file does not define is the same
 error it always was, since the disable is answered by what loaded. `steer hook` has no such flag.
 
-A later source replaces an earlier rule of the same name, and `disable = ["fff-over-grep"]` switches
+A later source replaces an earlier rule of the same name, and `disable = ["trash-over-rm"]` switches
 one off wherever it came from. What a repo file cannot do is quietly soften a rule it does not name:
 every matching rule is evaluated and the strongest action wins, so a `context` rule beside an
-inherited `deny` still denies. `PostToolUse` accepts only `context` rules, since denying or rewriting
-a call that already ran means nothing.
+inherited `deny` still denies.
 
 `steer validate` prints the whole stack — every source, the rules it declares, what each one tests,
 and what became of it once the sources collapsed:
 
 ```
 source    built-in
-rule      fff-over-grep            deny · shell · claude · 16 dropped, not in `agents`
-          Shell searches over indexed paths belong to the fff MCP tools.
-  match   any parsed.segments  head=[grep,egrep,fgrep,rg,ag,ack,ack-grep,ugrep] args!~[node_modules*,*/node_modules*] in_workspace pipeline_start
-  fires   grep -rn foo src
-  ignores gh pr list | grep foo
 rule      read-over-shell-pager    deny · shell · 15 agents · codex, goose: dropped, no read tool
           Shell file reads and line-range pagers belong to a read tool.
   match   any parsed.segments  head=[sed,gsed] args=[-n,-ne,-nE,-En,--quiet,--silent] pipeline_start
@@ -299,7 +398,7 @@ rule      read-over-shell-pager    deny · shell · 15 agents · codex, goose: d
 rule      edit-over-python         deny · shell · any agent
           disabled by /home/me/.config/steer/config.toml
           Inline Python programs fed to stdin belong to a real edit tool.
-rule      trash-over-rm            rewrite → trash · shell · 12 agents · codex, cline, goose, windsurf, antigravity: deny carrying the command
+rule      trash-over-rm            rewrite → trash · shell · pre-tool, skill · 12 agents · codex, cline, goose, windsurf, antigravity: deny carrying the command
           Deletes go to the trash so they stay recoverable.
   drops   -r -R -f -rf -fr -Rf -fR -rF --recursive --force
   match   any parsed.segments  head=rm
@@ -314,7 +413,7 @@ rule      no-curl  deny · Bash · any agent
 problem   /home/me/.config/steer/config.toml:6:8: `tool = "Bash"` can never match; ingest renames it to `shell`
 ```
 
-Trimmed to four of the built-ins; a run prints every rule of every source, and closes with
+Trimmed to three of the built-ins; a run prints every rule of every source, and closes with
 `ok <n> rules` where this one closes with a problem.
 
 After the tool comes the rule's verdict for every harness, in three groups: the ones it reaches, the
@@ -348,10 +447,20 @@ report failures loudly.
 
 ## The log
 
-Every deny, rewrite, and context injection appends a JSON line to `~/.local/state/steer/steer.jsonl`
-(`$XDG_STATE_HOME` honored) with the rule names, outcome, tool input, harness, agent type, session,
-and working directory. A failed write is ignored — losing a log line is not a reason to interfere
-with a tool call.
+Every deny, rewrite, redaction and context injection appends a JSON line to
+`~/.local/state/steer/steer.jsonl` (`$XDG_STATE_HOME` honored) with the event, rule names, outcome,
+tool input, harness, agent type, session, and working directory. A failed write is ignored — losing a
+log line is not a reason to interfere with a tool call.
+
+What your `redact` rules look for is blanked out of every logged input, and `replay` skips a command
+that lost a part that way. A redacted call is logged without its input, and a refused prompt without
+its text, since either may hold the credential the rule was there for.
+
+A call that matched a rule you had lifted names that rule under `granted`. `replay` leaves that rule
+out when it asks about the call again, and `suggest` doesn't count the call as one that got through.
+
+Stop rules and `/steer:allow` need to remember things between calls. That lives next to the log, one
+file per session under `sessions/`, and goes after seven days.
 
 Allowed **shell** calls are logged too, with an `allow` outcome and no rule names: a rule the model
 worked around leaves a deny followed seconds later by a command that got through, and the second line
@@ -375,8 +484,7 @@ whether it is right.
 
 A rule denies on what it names in `head`, so a pair whose follow-up leads with something else is a
 question rather than a finding — as likely the model taking the guidance as routing around it. Those
-are counted in one `weak` line that `--all` expands, while `--strong` prints only the findings,
-dropping the shapes. Where the rule does name the command, `signal` reports the condition that let
+are counted in one `weak` line that `--all` expands. Where the rule does name the command, `signal` reports the condition that let
 the call through: `in_workspace` or `pipeline_start` is usually the escape the rule documents, an
 argument usually a spelling it misses.
 

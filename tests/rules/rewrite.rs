@@ -25,7 +25,7 @@ fn rewrite_falls_through_when_the_replacement_is_missing() {
 fn a_deny_outranks_a_rewrite() {
     let sandbox = Sandbox::new("strongest");
     sandbox.stub_binary("trash");
-    let value = decision(&sandbox, "grep -rn foo src && rm -rf dist");
+    let value = decision(&sandbox, "cat README.md && rm -rf dist");
     assert!(is_denied(&value));
     assert!(value.pointer("/hookSpecificOutput/updatedInput").is_none());
 }

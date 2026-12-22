@@ -6,7 +6,8 @@
 // two lines of this output, not two data structures.
 
 use super::ink::{paint_outcome, row, Ink};
-use crate::{harness, rules};
+use crate::harness::{self, Support};
+use crate::rules::{self, Moment};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -20,10 +21,18 @@ pub fn headline(spec: &rules::RuleSpec, ink: &Ink) -> String {
         } => ink.yellow(&format!("rewrite → {head}")),
         action => paint_outcome(ink, action.outcome()),
     };
-    let tool = spec.tool.clone().unwrap_or_else(|| "any tool".into());
+    let tool = spec.tool.as_deref().unwrap_or("any tool");
+    let moments: Vec<&str> = spec.moments().iter().map(Moment::as_str).collect();
+    let moments = moments.join(", ");
+    let scope = match &spec.events {
+        None => tool.to_string(),
+        // Neither is about a tool, and compiling refuses a gate on one.
+        Some(_) if spec.hears(Moment::Stop) || spec.hears(Moment::Prompt) => moments,
+        Some(_) => format!("{tool} · {moments}"),
+    };
     format!(
         "{action} {} {}",
-        ink.dim(&format!("· {tool} ·")),
+        ink.dim(&format!("· {scope} ·")),
         audience(spec, ink)
     )
 }
@@ -37,15 +46,19 @@ pub fn headline(spec: &rules::RuleSpec, ink: &Ink) -> String {
 /// ones buries that.
 fn audience(spec: &rules::RuleSpec, ink: &Ink) -> String {
     let mut applies = Vec::new();
-    let mut degraded = Vec::new();
+    let mut degraded: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut dropped: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-    let rewrite = matches!(spec.action, rules::Action::Rewrite { .. });
     for harness in harness::all() {
         let name = harness.agent.as_str();
-        match spec.dropped_for(harness.agent) {
-            Some(why) => dropped.entry(why).or_default().push(name),
-            None if rewrite && !harness.capabilities.rewrite => degraded.push(name),
-            None => applies.push(name),
+        let support = match &spec.action {
+            rules::Action::Rewrite { .. } => harness.capabilities.rewrite,
+            rules::Action::Redact {} => harness.capabilities.redact,
+            _ => Support::Yes,
+        };
+        match (spec.dropped_for(harness.agent), support) {
+            (Some(why), _) => dropped.entry(why).or_default().push(name),
+            (None, Support::Weaker(how)) => degraded.entry(how).or_default().push(name),
+            (None, _) => applies.push(name),
         }
     }
     if applies.len() == harness::all().count() {
@@ -59,10 +72,10 @@ fn audience(spec: &rules::RuleSpec, ink: &Ink) -> String {
             None => format!("{} agents", applies.len()),
         }));
     }
-    if !degraded.is_empty() {
-        parts.push(ink.yellow(&match spell(&degraded) {
-            Some(names) => format!("{names}: deny carrying the command"),
-            None => format!("{} as a deny carrying the command", degraded.len()),
+    for (how, names) in degraded {
+        parts.push(ink.yellow(&match spell(&names) {
+            Some(names) => format!("{names}: {how}"),
+            None => format!("{} agents: {how}", names.len()),
         }));
     }
     for (why, names) in dropped {
@@ -99,17 +112,19 @@ pub fn print_rule(spec: &rules::RuleSpec, cwd: &Path, ink: &Ink) {
     // A rule fires when any block holds, and a block holds when every condition
     // under it holds against the same binding — so one line per block, with its
     // conditions read as an AND.
-    let width = spec
-        .blocks
+    let matching = spec.blocks.iter().map(|block| ("  match", block));
+    let settling = spec.until.iter().map(|block| ("  until", block));
+    let blocks: Vec<_> = matching.chain(settling).collect();
+    let width = blocks
         .iter()
-        .map(|block| binding(block).chars().count())
+        .map(|(_, block)| binding(block).chars().count())
         .max()
         .unwrap_or(0);
-    for block in &spec.blocks {
+    for (label, block) in blocks {
         let binding = ink.dim(&format!("{:<width$}", binding(block)));
         row(
             ink,
-            "  match",
+            label,
             &format!("{binding}  {}", conditions(block, ink)),
         );
     }

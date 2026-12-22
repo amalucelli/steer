@@ -12,7 +12,8 @@
 // history can, `harness` holds one descriptor per harness steer speaks to,
 // `hook` runs the sequence between a payload and a response, `shim` holds the
 // plugin files the harnesses that cannot spawn a process need, `log` records
-// what was acted on, and `cli` is the terminal surface over all of it.
+// what was acted on, `session` keeps what one call has to tell a later one, and
+// `cli` is the terminal surface over all of it.
 
 mod cli;
 mod config;
@@ -21,6 +22,7 @@ mod hook;
 mod log;
 mod replay;
 mod rules;
+mod session;
 mod shell;
 mod shim;
 
@@ -29,18 +31,32 @@ use cli::{Cli, Sub};
 use serde::Deserialize;
 use std::panic::AssertUnwindSafe;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, clap::ValueEnum)]
 #[value(rename_all = "PascalCase")]
 pub enum Event {
     PreToolUse,
+    /// A command a skill runs while it loads, which never reaches `PreToolUse`.
+    PreSkillShellCommand,
     PostToolUse,
+    /// Sent in place of `PostToolUse` for a call that failed, by the harnesses
+    /// that tell the two apart. Its output can't be replaced.
+    PostToolUseFailure,
+    UserPromptSubmit,
+    /// A command the user typed, which is the only place a grant comes from.
+    UserPromptExpansion,
+    Stop,
 }
 
 impl Event {
     pub fn as_str(&self) -> &'static str {
         match self {
             Event::PreToolUse => "PreToolUse",
+            Event::PreSkillShellCommand => "PreSkillShellCommand",
             Event::PostToolUse => "PostToolUse",
+            Event::PostToolUseFailure => "PostToolUseFailure",
+            Event::UserPromptSubmit => "UserPromptSubmit",
+            Event::UserPromptExpansion => "UserPromptExpansion",
+            Event::Stop => "Stop",
         }
     }
 }
@@ -127,6 +143,7 @@ fn main() {
             all,
         } => cli::suggest_cmd(since, apply, draft, all),
         Sub::Validate { config } => cli::validate(config.as_deref()),
+        Sub::Harnesses { agent, markdown } => cli::harnesses(agent, markdown),
         Sub::Init { agent, force } => cli::init(agent, force),
     };
 

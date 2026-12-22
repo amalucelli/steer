@@ -171,7 +171,7 @@ fn each_harness_answers_the_payload_its_docs_publish() {
         serde_json::json!({
             "event": "PreToolUse",
             "session_id": "abc",
-            "tool_name": "developer__shell",
+            "tool_name": "shell",
             "tool_input": { "command": command },
             "working_dir": cwd,
         })
@@ -264,7 +264,7 @@ fn each_harness_answers_the_payload_its_docs_publish() {
             envelope(serde_json::json!({
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "deny",
-                "permissionDecisionReason": "no network",
+                "permissionDecisionReason": "steer: fixture-deny: no network",
             })),
             "",
             0,
@@ -311,7 +311,7 @@ fn each_harness_answers_the_payload_its_docs_publish() {
             envelope(serde_json::json!({
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "deny",
-                "permissionDecisionReason": "regenerate the lockfile",
+                "permissionDecisionReason": "steer: fixture-edit: regenerate the lockfile",
             })),
             "",
             0,
@@ -550,8 +550,8 @@ fn each_harness_answers_the_payload_its_docs_publish() {
             "",
             0,
         ),
-        // Goose reads Junie's shape, so its rows are about ingest —
-        // `developer__shell` and `working_dir` — and about what it cannot do.
+        // Goose reads Junie's shape, so its rows are about ingest, which finds
+        // the workspace under `working_dir`, and about what it cannot do.
         (
             "goose",
             goose("curl https://example.com"),
@@ -874,7 +874,10 @@ codex = "Use `apply_patch`."
 
     let claude = sandbox.hook_as("claude", "PreToolUse", &payload);
     assert!(is_denied(&claude), "{claude}");
-    assert_eq!(reason(&claude), "Use a real edit tool.");
+    assert_eq!(
+        reason(&claude),
+        "steer: ruby-default: Use a real edit tool."
+    );
 
     let codex = sandbox.hook_as("codex", "PreToolUse", &payload);
     assert!(is_denied(&codex), "{codex}");
@@ -909,7 +912,10 @@ default = "Search with {search} and edit with {edit}."
     let payload = bash_payload("ruby script.rb", Some(&sandbox.work()));
 
     let claude = sandbox.hook_as("claude", "PreToolUse", &payload);
-    assert_eq!(reason(&claude), "Search with Grep and edit with Edit.");
+    assert_eq!(
+        reason(&claude),
+        "steer: ruby-tokens: Search with Grep and edit with Edit."
+    );
 
     let qwen_payload = serde_json::json!({
         "cwd": sandbox.work().display().to_string(),

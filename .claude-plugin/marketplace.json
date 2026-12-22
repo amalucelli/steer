@@ -1,0 +1,14 @@
+{
+  "name": "steer",
+  "description": "steer's plugin for Claude Code",
+  "owner": {
+    "name": "Alexandre Guimarães Malucelli"
+  },
+  "plugins": [
+    {
+      "name": "steer",
+      "source": "./integrations/claude-code",
+      "description": "Registers steer's hooks, draws its denies quietly, and lets you lift a rule for a session"
+    }
+  ]
+}

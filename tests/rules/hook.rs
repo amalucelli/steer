@@ -55,13 +55,26 @@ message = "that notebook holds a credential"
 }
 
 #[test]
-fn post_tool_use_only_injects_context() {
+fn a_note_is_given_once_before_the_call_unless_its_rule_asks_for_after() {
     let sandbox = Sandbox::new("post");
     sandbox.write_global(
         r#"
 [[rules]]
+name = "note-before"
+tool = "shell"
+
+[[rules.match]]
+any = "parsed.segments"
+head = { any_of = ["cargo"] }
+
+[rules.action]
+kind = "context"
+message = "this one takes a while"
+
+[[rules]]
 name = "note-tests"
 tool = "shell"
+events = ["post-tool"]
 
 [[rules.match]]
 any = "parsed.segments"
@@ -71,7 +84,37 @@ head = { any_of = ["cargo"] }
 [rules.action]
 kind = "context"
 message = "failures here are often stale fixtures"
+
+[[rules]]
+name = "note-output"
+tool = "shell"
+
+[[rules.match]]
+output = { matches = "0 passed" }
+
+[rules.action]
+kind = "context"
+message = "nothing ran"
 "#,
+    );
+    let before = bash_payload("cargo test", Some(&sandbox.work()));
+    assert_eq!(
+        sandbox
+            .hook("PreToolUse", &before)
+            .pointer("/hookSpecificOutput/additionalContext"),
+        Some(&serde_json::json!("this one takes a while"))
+    );
+    let empty = serde_json::json!({
+        "tool_name": "Bash",
+        "tool_input": { "command": "make check" },
+        "tool_response": { "stdout": "0 passed" },
+    })
+    .to_string();
+    assert_eq!(
+        sandbox
+            .hook("PostToolUse", &empty)
+            .pointer("/hookSpecificOutput/additionalContext"),
+        Some(&serde_json::json!("nothing ran"))
     );
     let payload = serde_json::json!({
         "hook_event_name": "PostToolUse",
@@ -86,13 +129,13 @@ message = "failures here are often stale fixtures"
     );
 
     // A deny rule is inert after the call already ran.
-    let grep = serde_json::json!({
+    let read = serde_json::json!({
         "hook_event_name": "PostToolUse",
         "tool_name": "Bash",
-        "tool_input": { "command": "grep -rn foo src" },
+        "tool_input": { "command": "cat README.md" },
     })
     .to_string();
-    assert_eq!(sandbox.hook("PostToolUse", &grep), serde_json::Value::Null);
+    assert_eq!(sandbox.hook("PostToolUse", &read), serde_json::Value::Null);
 }
 
 #[test]
@@ -101,9 +144,10 @@ fn every_deny_is_logged_with_its_rule_and_agent_type() {
     let payload = serde_json::json!({
         "session_id": "s1",
         "agent_type": "Explore",
+        "agent_id": "agent-1",
         "cwd": sandbox.work().display().to_string(),
         "tool_name": "Bash",
-        "tool_input": { "command": "grep -rn foo src" },
+        "tool_input": { "command": "cat README.md" },
     })
     .to_string();
     sandbox.hook("PreToolUse", &payload);
@@ -112,13 +156,39 @@ fn every_deny_is_logged_with_its_rule_and_agent_type() {
     assert_eq!(lines.len(), 1);
     let entry: serde_json::Value = serde_json::from_str(&lines[0]).expect("json line");
     assert_eq!(entry["outcome"], "deny");
-    assert_eq!(entry["rules"], serde_json::json!(["fff-over-grep"]));
+    assert_eq!(entry["rules"], serde_json::json!(["read-over-shell-pager"]));
     assert_eq!(entry["agent_type"], "Explore");
+    assert_eq!(entry["agent_id"], "agent-1");
     assert_eq!(entry["harness"], "claude");
-    assert_eq!(entry["tool_input"]["command"], "grep -rn foo src");
+    assert_eq!(entry["tool_input"]["command"], "cat README.md");
     // The harness sent `Bash`; everything past the boundary speaks the
     // canonical vocabulary.
     assert_eq!(entry["tool_name"], "shell");
+}
+
+// A model runs tools in parallel, so hooks append to one log at the same time.
+// Escapes and quotes in the command are what split an entry into many writes.
+#[test]
+fn parallel_hooks_each_leave_one_whole_log_line() {
+    let sandbox = Sandbox::new("parallellog");
+    let command = format!("echo {}", "\"word\\n\" ".repeat(200));
+
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                for _ in 0..10 {
+                    decision(&sandbox, &command);
+                }
+            });
+        }
+    });
+
+    let lines = sandbox.log_lines();
+    assert_eq!(lines.len(), 80);
+    for line in &lines {
+        let entry: serde_json::Value = serde_json::from_str(line).expect("a whole json line");
+        assert_eq!(entry["tool_input"]["command"], command);
+    }
 }
 
 // A deny is only half the story: the command that ran instead is what names the
@@ -175,7 +245,7 @@ message = "not against prod"
     assert!(said.contains("no-prod-psql"), "{said}");
     assert!(said.contains("`shell`"), "{said}");
 
-    let value = decision(&sandbox, "grep -rn foo src");
+    let value = decision(&sandbox, "cat README.md");
     assert!(is_denied(&value), "{value}");
     assert!(!note(&value).is_empty(), "{value}");
 
@@ -231,7 +301,7 @@ fn broken_input_and_broken_config_still_allow() {
     sandbox.write_global("this is not = valid toml [[[\n");
     let stdout = sandbox.run(
         &["hook", "--event", "PreToolUse", "--agent", "claude"],
-        &bash_payload("grep -rn foo src", Some(&sandbox.work())),
+        &bash_payload("cat README.md", Some(&sandbox.work())),
     );
     let value: serde_json::Value = serde_json::from_str(&stdout).expect("json");
     assert!(!is_denied(&value));
@@ -244,19 +314,22 @@ fn an_unknown_event_allows_rather_than_blocks() {
     let sandbox = Sandbox::new("badevent");
     let stdout = sandbox.run(
         &["hook", "--event", "Nonsense"],
-        &bash_payload("grep -rn x src", Some(&sandbox.work())),
+        &bash_payload("cat README.md", Some(&sandbox.work())),
     );
     assert!(stdout.contains("systemMessage"), "{stdout}");
     assert!(!stdout.contains("\"deny\""));
     // The envelope lands in the model's context, so it carries what the caller
     // can act on and none of the terminal furniture around it.
-    assert!(stdout.contains("PreToolUse, PostToolUse"), "{stdout}");
+    assert!(
+        stdout.contains("PreToolUse, PreSkillShellCommand"),
+        "{stdout}"
+    );
     assert!(!stdout.contains("For more information"), "{stdout}");
     assert!(!stdout.contains('\u{1b}'), "{stdout}");
 
     let stdout = sandbox.run(
         &["hook", "--bogus", "--event", "PreToolUse"],
-        &bash_payload("grep -rn x src", Some(&sandbox.work())),
+        &bash_payload("cat README.md", Some(&sandbox.work())),
     );
     assert!(stdout.contains("--bogus"), "{stdout}");
     assert!(!stdout.contains("\"deny\""), "{stdout}");
