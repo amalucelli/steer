@@ -47,16 +47,23 @@ export const register: Register = on => {
     const { Box, Text } = $.ui.resolve(e)
     if (!e.props.isExpanded) {
       return (
-        <Text dimColor>
-          ↪ {label(e.props)} · steer: {rule}
-        </Text>
+        <Box marginTop={1}>
+          <Text dimColor>
+            ↪ {label(e.props)} · steer: {rule}
+          </Text>
+        </Box>
       )
     }
     const { command, file_path } = (e.props.input ?? {}) as Input
     return (
-      <Box flexDirection="column">
-        <Text dimColor>{`↪ ${e.props.tool}(${command ?? file_path ?? JSON.stringify(e.props.input)})`}</Text>
-        <Box paddingLeft={4}>
+      <Box flexDirection="column" marginTop={1}>
+        <Box>
+          <Box flexShrink={0}>
+            <Text dimColor>{'↪ '}</Text>
+          </Box>
+          <Text dimColor>{`${e.props.tool}(${command ?? file_path ?? JSON.stringify(e.props.input)})`}</Text>
+        </Box>
+        <Box paddingLeft={5}>
           <Text dimColor>{String(e.props.output)}</Text>
         </Box>
       </Box>
@@ -84,7 +91,7 @@ export const register: Register = on => {
     const failed = rest.filter(call => call.isErrored || call.isInterrupted)
     const ran = rest.filter(call => !running.includes(call) && !failed.includes(call))
     return (
-      <Box flexDirection="column" paddingLeft={2}>
+      <Box flexDirection="column" marginTop={1} paddingLeft={2}>
         {ran.length > 0 && <Text dimColor>{summary(ran)}</Text>}
         {running.map(call => (
           <Text>Running {label(call)}</Text>
