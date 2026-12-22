@@ -261,7 +261,7 @@ at the start of a session when that `steer` is too old for it. If `steer hook` i
 
 - It registers every hook steer uses.
 - A denied call is one dim line naming the rule. The model still reads the whole message, and
-  `ctrl+o` shows it to you. Errors that aren't steer's stay as they are.
+  `ctrl+o` shows it to you. Errors that aren't steer's stay red.
 - `/steer:allow <rule>` lifts a rule for the rest of the session, subagents included, and Claude
   retries the call if it was just refused. `/steer:deny <rule>` puts the rule back. Without a rule,
   either one lists them all and marks the lifted ones.

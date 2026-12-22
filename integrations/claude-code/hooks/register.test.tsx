@@ -33,24 +33,36 @@ test('a rule name can hold anything', async $ => {
   await ui.unmount()
 })
 
-test('any other error and an expanded row are left to the engine', async $ => {
+test('any other error is left to the engine', async $ => {
   const others = [
     { ...call, output: 'Exit code 1\nruff not found' },
     { ...call, output: `Exit code 1\n${STEERED}` },
     { ...call, output: 'steer: trash-over-rm: printed by a test' },
-    { ...call, isExpanded: true },
   ]
   for (const props of others) {
-    const ui = await $.ui.mount({ ...TERMINAL, component: 'ToolUse', props })
-    expect(await drawn(ui)).not.toContain('· steer:')
-    await ui.unmount()
+    for (const isExpanded of [false, true]) {
+      const ui = await $.ui.mount({ ...TERMINAL, component: 'ToolUse', props: { ...props, isExpanded } })
+      expect(await ui.keepsBeneath()).toBe(true)
+      await ui.unmount()
+    }
   }
 })
 
-test('only the result of a folded, steered call is hidden', async $ => {
+test('an expanded, steered call shows the whole command and message, dimmed', async $ => {
+  const command = `echo ${'x'.repeat(100)}\nsed -n 1,50p src/main.rs`
+  const output = `${STEERED}\n\nEscapes: after a pipe.`
+  const props = { ...call, input: { command }, output, isExpanded: true }
+  const ui = await $.ui.mount({ ...TERMINAL, component: 'ToolUse', props })
+  expect(await ui.keepsBeneath()).toBe(false)
+  expect(await ui.find({ type: 'Text', text: `○ Bash(${command})` })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: output })).toBeDefined()
+  await ui.unmount()
+})
+
+test('only the result of a steered call is hidden', async $ => {
   const cases = [
     { props: call, isKept: false },
-    { props: { ...call, isExpanded: true }, isKept: true },
+    { props: { ...call, isExpanded: true }, isKept: false },
     { props: { ...call, output: 'Exit code 1\nruff not found' }, isKept: true },
   ]
   for (const { props, isKept } of cases) {
@@ -84,9 +96,17 @@ test('a folded run keeps its count and names the rule', async $ => {
   expect(await live.find({ type: 'Text', text: /Ran/ })).toBeUndefined()
   await live.unmount()
 
-  const broken = { ...call, output: 'Exit code 1' }
-  const mixed = { ...props, calls: [call, broken] }
-  const engine = await $.ui.mount({ ...TERMINAL, component: 'ToolGroup', props: mixed })
-  expect(await drawn(engine)).not.toContain('calls · steer:')
+  const broken = { ...call, input: { command: 'jj -q' }, output: 'Exit code 1' }
+  const cut = { ...call, input: { command: 'sleep 9' }, isErrored: false, isInterrupted: true }
+  const mixed = { ...props, calls: [call, broken, cut] }
+  const own = await $.ui.mount({ ...TERMINAL, component: 'ToolGroup', props: mixed })
+  expect(await own.find({ type: 'Text', text: /jj -q · failed/ })).toBeDefined()
+  expect(await own.find({ type: 'Text', text: /sleep 9 · interrupted/ })).toBeDefined()
+  expect(await own.find({ type: 'Text', text: /steer: read-over-shell-pager$/ })).toBeDefined()
+  await own.unmount()
+
+  const unsteered = { ...props, calls: [read, broken] }
+  const engine = await $.ui.mount({ ...TERMINAL, component: 'ToolGroup', props: unsteered })
+  expect(await engine.keepsBeneath()).toBe(true)
   await engine.unmount()
 })

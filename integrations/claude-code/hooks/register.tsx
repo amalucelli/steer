@@ -2,7 +2,7 @@
 //
 // A deny is steer working, and the model needs to read it as a failed call. The
 // person watching does not: in red it looks like something broke. Only the
-// drawing changes, and ctrl+o still shows the whole message.
+// drawing changes, and ctrl+o shows the whole message, dim too.
 
 import type { Register } from 'claude-code'
 
@@ -12,6 +12,7 @@ import type { Register } from 'claude-code'
 const SIGNED = /^(?:Error: )?PreToolUse:\S+ hook error: steer: (.+?): /
 
 type Call = { tool: string; input: unknown; isErrored: boolean; output?: unknown }
+type Input = { command?: string; file_path?: string }
 
 const steeredBy = (call: { isErrored: boolean; output?: unknown }) => {
   if (!call.isErrored || typeof call.output !== 'string') return undefined
@@ -19,7 +20,7 @@ const steeredBy = (call: { isErrored: boolean; output?: unknown }) => {
 }
 
 const label = ({ tool, input }: Call) => {
-  const { command, file_path } = (input ?? {}) as { command?: string; file_path?: string }
+  const { command, file_path } = (input ?? {}) as Input
   const text = (command ?? file_path ?? '').split('\n')[0] ?? ''
   const short = text.length > 80 ? `${text.slice(0, 79)}…` : text
   return command === undefined ? `${tool} ${short}`.trim() : short
@@ -42,41 +43,60 @@ const summary = (calls: readonly Call[]) => {
 export const register: Register = on => {
   on('ui.render', { component: 'ToolUse' }, ($, e, next) => {
     const rule = steeredBy(e.props)
-    if (rule === undefined || e.props.isExpanded) return next(e)
-    const { Text } = $.ui.resolve(e)
+    if (rule === undefined) return next(e)
+    const { Box, Text } = $.ui.resolve(e)
+    if (!e.props.isExpanded) {
+      return (
+        <Text dimColor>
+          ○ {label(e.props)} · steer: {rule}
+        </Text>
+      )
+    }
+    const { command, file_path } = (e.props.input ?? {}) as Input
     return (
-      <Text dimColor>
-        ○ {label(e.props)} · steer: {rule}
-      </Text>
+      <Box flexDirection="column">
+        <Text dimColor>{`○ ${e.props.tool}(${command ?? file_path ?? JSON.stringify(e.props.input)})`}</Text>
+        <Box paddingLeft={4}>
+          <Text dimColor>{String(e.props.output)}</Text>
+        </Box>
+      </Box>
     )
   })
 
+  // The row above draws the message, since a call in an unfolded group has no
+  // result of its own.
   on('ui.render', { component: 'ToolResult' }, ($, e, next) => {
-    if (steeredBy(e.props) === undefined || e.props.isExpanded) return next(e)
+    if (steeredBy(e.props) === undefined) return next(e)
     const { Box } = $.ui.resolve(e)
     return <Box />
   })
 
-  // A folded run of calls names the reason of a failed one and cannot be told to
-  // leave it out, so the line is drawn whole. Any failure that is not steer's
-  // keeps the engine's own line, which says what went wrong.
+  // The engine's line for a folded run quotes a refused call and cannot be told to
+  // leave it out, so a run that has one is drawn whole, other failures included.
   on('ui.render', { component: 'ToolGroup' }, ($, e, next) => {
     const { calls, isExpanded } = e.props
-    const failed = calls.filter(call => call.isErrored || call.isInterrupted)
-    const rules = failed.map(steeredBy)
-    if (isExpanded || failed.length === 0 || rules.includes(undefined)) return next(e)
+    const refused = calls.filter(call => steeredBy(call) !== undefined)
+    if (isExpanded || refused.length === 0) return next(e)
     const { Box, Text } = $.ui.resolve(e)
-    const running = calls.filter(call => call.isRunning)
-    const ran = calls.filter(call => !call.isRunning && !failed.includes(call))
+    const rules = refused.flatMap(call => steeredBy(call)!.split(', '))
+    const rest = calls.filter(call => !refused.includes(call))
+    const running = rest.filter(call => call.isRunning)
+    const failed = rest.filter(call => call.isErrored || call.isInterrupted)
+    const ran = rest.filter(call => !running.includes(call) && !failed.includes(call))
     return (
       <Box flexDirection="column" paddingLeft={2}>
         {ran.length > 0 && <Text dimColor>{summary(ran)}</Text>}
         {running.map(call => (
           <Text>Running {label(call)}</Text>
         ))}
+        {failed.map(call => (
+          <Text color="error">
+            ✗ {label(call)} · {call.isInterrupted ? 'interrupted' : 'failed'}
+          </Text>
+        ))}
         <Text dimColor>
-          ○ {failed.length === 1 ? label(failed[0]!) : `${failed.length} calls`} · steer:{' '}
-          {[...new Set(rules.flatMap(rule => rule!.split(', ')))].join(', ')}
+          ○ {refused.length === 1 ? label(refused[0]!) : `${refused.length} calls`} · steer:{' '}
+          {[...new Set(rules)].join(', ')}
         </Text>
       </Box>
     )
