@@ -48,14 +48,14 @@ export const register: Register = on => {
     if (!e.props.isExpanded) {
       return (
         <Text dimColor>
-          ○ {label(e.props)} · steer: {rule}
+          ↪ {label(e.props)} · steer: {rule}
         </Text>
       )
     }
     const { command, file_path } = (e.props.input ?? {}) as Input
     return (
       <Box flexDirection="column">
-        <Text dimColor>{`○ ${e.props.tool}(${command ?? file_path ?? JSON.stringify(e.props.input)})`}</Text>
+        <Text dimColor>{`↪ ${e.props.tool}(${command ?? file_path ?? JSON.stringify(e.props.input)})`}</Text>
         <Box paddingLeft={4}>
           <Text dimColor>{String(e.props.output)}</Text>
         </Box>
@@ -95,7 +95,7 @@ export const register: Register = on => {
           </Text>
         ))}
         <Text dimColor>
-          ○ {refused.length === 1 ? label(refused[0]!) : `${refused.length} calls`} · steer:{' '}
+          ↪ {refused.length === 1 ? label(refused[0]!) : `${refused.length} calls`} · steer:{' '}
           {[...new Set(rules)].join(', ')}
         </Text>
       </Box>

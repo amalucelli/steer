@@ -54,7 +54,7 @@ test('an expanded, steered call shows the whole command and message, dimmed', as
   const props = { ...call, input: { command }, output, isExpanded: true }
   const ui = await $.ui.mount({ ...TERMINAL, component: 'ToolUse', props })
   expect(await ui.keepsBeneath()).toBe(false)
-  expect(await ui.find({ type: 'Text', text: `○ Bash(${command})` })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: `↪ Bash(${command})` })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: output })).toBeDefined()
   await ui.unmount()
 })
