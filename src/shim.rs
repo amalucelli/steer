@@ -9,7 +9,7 @@
 // the binary the shim spawns: there is no version to skew and nothing to
 // install.
 //
-// A shim moves bytes and translates three outcomes; it never parses a command
+// A shim moves bytes and translates a few outcomes; it never parses a command
 // line or maps a tool name, which keeps all of that on the Rust side.
 
 use crate::Agent;

@@ -177,6 +177,11 @@ fn a_harness_answers_a_redaction_in_its_own_shape() {
             json!({ "toolCall": { "name": "run_command", "args": { "CommandLine": "x" } }, "result": TOKEN }),
             json!({ "overwriteResult": "[redacted]" }),
         ),
+        (
+            "pi",
+            json!({ "toolName": "bash", "input": { "command": "x" }, "output": { "content": [{ "type": "text", "text": TOKEN }], "details": { "exitCode": 0 } } }),
+            json!({ "outcome": "redact", "updated_output": { "content": [{ "type": "text", "text": "[redacted]" }], "details": { "exitCode": 0 } } }),
+        ),
     ];
     for (agent, payload, want) in cases {
         let answer = sandbox.hook_as(agent, "PostToolUse", &payload.to_string());
@@ -259,6 +264,9 @@ fn a_credential_in_a_prompt_is_refused_without_repeating_it() {
     assert_eq!(gemini["decision"], "deny");
     let cursor = sandbox.hook_as("cursor", "UserPromptSubmit", &payload);
     assert_eq!(cursor["continue"], false);
+    let pi = sandbox.hook_as("pi", "UserPromptSubmit", &payload);
+    assert_eq!(pi["outcome"], "deny");
+    assert!(!pi.to_string().contains(TOKEN), "{pi}");
 }
 
 #[test]
@@ -367,6 +375,11 @@ message = "lint first"
             "antigravity",
             json!({ "conversationId": "a", "toolCall": { "name": "run_command", "args": { "CommandLine": "codegen" } } }),
             json!({ "decision": "continue", "reason": "lint first" }),
+        ),
+        (
+            "pi",
+            json!({ "session_id": "i", "toolName": "bash", "input": { "command": "codegen" } }),
+            json!({ "outcome": "deny", "message": "lint first" }),
         ),
     ];
     for (agent, payload, want) in cases {

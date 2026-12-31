@@ -105,9 +105,9 @@ Denying a call works under every harness. The rest depends on what each one lets
 `weaker` works in the lesser form named. `not yet` means the harness documents a way and steer does
 not use it. `unknown` means its documentation does not say, and steer treats it as a no.
 
-`skill`, `redact`, `stop`, `prompt` and `grants` have been tried only in Claude Code. For every other
-harness, a `yes` or `weaker` there comes from its documentation. Try one before you rely on it,
-`redact` above all, since a harness that ignores the answer shows the model the secret and says
+`skill`, `redact`, `stop`, `prompt` and `grants` have been tried only in Claude Code, and `redact`,
+`stop` and `prompt` in pi too. For every other harness, a `yes` or `weaker` there comes from its
+documentation. Try one before you rely on it, `redact` above all, since a harness that ignores the answer shows the model the secret and says
 nothing: have the agent print a made-up token, and ask it what it read.
 
 A rule that needs something a harness lacks is dropped there, and `steer validate` says which and

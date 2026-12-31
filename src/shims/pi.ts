@@ -1,6 +1,6 @@
 // steer's pi extension. pi loads extensions into its own process rather than
 // spawning anything, so this file runs the steer binary and turns its answer
-// into a block or an edited command.
+// into a block, an edited command, blanked-out output or another turn.
 //
 // Nothing is imported on purpose: no package has to resolve for the file to
 // work. pi's own objects therefore have no types to name, and the parameters
@@ -17,45 +17,49 @@
 
 const TIMEOUT_MS = 5000;
 
-// pi's subprocess API hands the child no stdin at all, so the payload rides in
-// argv and a shell pipes it back to where steer reads it. As `$1` rather than
-// inside the script, which leaves nothing to quote.
-const PIPE = 'printf \'%s\' "$1" | steer hook --event PreToolUse --agent pi';
+// pi's own subprocess API hands the child no stdin, and a tool's output can be
+// too long for an argument.
+const { spawn } = (globalThis as any).process.getBuiltinModule("node:child_process");
 
-// The one place steer's fail-open guarantee leaves Rust: every failure returns
-// null, and null lets the tool call through untouched.
-//
-// `pi.exec` resolves rather than rejecting when the binary is missing, and
-// reports it as an exit of 1 — indistinguishable from steer failing.
-async function ask(pi: any, ctx: any, payload: any) {
-  try {
-    const result = await pi.exec("sh", ["-c", PIPE, "steer", JSON.stringify(payload)], {
-      cwd: ctx.cwd,
-      signal: ctx.signal,
+// The one place steer's fail-open guarantee leaves Rust: every failure answers
+// null, and null leaves what pi was doing untouched.
+function ask(event: string, ctx: any, payload: any): Promise<any> {
+  return new Promise((resolve) => {
+    const child = spawn("steer", ["hook", "--event", event, "--agent", "pi"], {
+      stdio: ["pipe", "pipe", "ignore"],
       timeout: TIMEOUT_MS,
     });
-    if (result.code !== 0) {
-      return null;
-    }
-    const answer = JSON.parse(result.stdout);
-    return typeof answer.outcome === "string" ? answer : null;
-  } catch {
-    return null;
-  }
+    let text = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => (text += chunk));
+    child.on("error", () => resolve(null));
+    child.on("close", () => {
+      try {
+        const answer = JSON.parse(text);
+        resolve(typeof answer.outcome === "string" ? answer : null);
+      } catch {
+        resolve(null);
+      }
+    });
+    // steer closing early shows up in `close`; unheard, it would end pi.
+    child.stdin.on("error", () => {});
+    child.stdin.end(
+      JSON.stringify({ ...payload, cwd: ctx.cwd, session_id: ctx.sessionManager.getSessionId() }),
+    );
+  });
+}
+
+// The fields that carry file text are dropped, since no rule reads them and
+// steer logs the input of a call it denies. `oldText` and `newText` are `edit`'s
+// older flat form.
+function call(event: any) {
+  const { content, edits, oldText, newText, ...input } = event.input ?? {};
+  return { toolName: event.toolName, input };
 }
 
 export default function (pi: any) {
   pi.on("tool_call", async (event: any, ctx: any) => {
-    // The fields that carry file text, dropped so the payload stays well
-    // inside the argument-length limit — `oldText` and `newText` are `edit`'s
-    // older flat form. No rule reads any of them: a rule about a file gates on
-    // `path`, which survives.
-    const { content, edits, oldText, newText, ...input } = event.input ?? {};
-    const answer = await ask(pi, ctx, {
-      toolName: event.toolName,
-      input,
-      cwd: ctx.cwd,
-    });
+    const answer = await ask("PreToolUse", ctx, call(event));
     if (!answer) {
       return undefined;
     }
@@ -71,5 +75,59 @@ export default function (pi: any) {
       console.error(answer.message);
     }
     return undefined;
+  });
+
+  // A failed command comes through here too, and its output can hold a token as
+  // well as any other.
+  pi.on("tool_result", async (event: any, ctx: any) => {
+    const answer = await ask("PostToolUse", ctx, {
+      ...call(event),
+      output: {
+        content: event.content.filter((block: any) => block.type === "text"),
+        details: event.details,
+      },
+    });
+    if (answer?.outcome !== "redact") {
+      return undefined;
+    }
+    const { content, details } = answer.updated_output;
+    return {
+      content: event.content.map((block: any) => (block.type === "text" ? content.shift() : block)),
+      details,
+    };
+  });
+
+  pi.on("input", async (event: any, ctx: any) => {
+    // Nobody typed this one, so there is no one to rephrase it.
+    if (event.source === "extension") {
+      return undefined;
+    }
+    const answer = await ask("UserPromptSubmit", ctx, { prompt: event.text });
+    if (answer?.outcome !== "deny") {
+      return undefined;
+    }
+    if (ctx.hasUI) {
+      ctx.ui.notify(answer.message, "error");
+    } else {
+      console.error(answer.message);
+    }
+    return { action: "handled" };
+  });
+
+  pi.on("agent_before_settle", async (event: any, ctx: any) => {
+    if (event.outcome !== "completed") {
+      return undefined;
+    }
+    const answer = await ask("Stop", ctx, {});
+    if (answer?.outcome !== "deny") {
+      return undefined;
+    }
+    const message = {
+      type: "custom_message",
+      customType: "steer",
+      content: answer.message,
+      display: true,
+    };
+    return { entries: [...event.entries, message], continue: true };
   });
 }

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.1 (2026-12-31)
+
+### Added
+
+- Redact, stop and prompt rules work in pi. Run `steer init --agent pi --force` to replace the extension an older steer wrote.
+
 ## 0.6.0 (2026-12-21)
 
 ### Breaking

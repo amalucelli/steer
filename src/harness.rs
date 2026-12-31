@@ -1098,10 +1098,8 @@ static OPENCODE: Harness = Harness {
     response: Response::Neutral,
 };
 
-/// pi is the one shim that cannot pipe: its subprocess API takes no stdin, so
-/// the shim pipes through `sh` and strips the content-bearing fields on the way
-/// to keep the payload inside `ARG_MAX`. Nothing steer reads is lost — rules
-/// gate on `path`, never on a file's contents.
+/// The one shim that reaches past the tool call: pi hands an extension the
+/// prompt, the tool's result and the moment before the agent stops as well.
 static PI: Harness = Harness {
     agent: Agent::Pi,
     registration: "`.pi/extensions/steer.ts`, written by `steer init`",
@@ -1111,7 +1109,7 @@ static PI: Harness = Harness {
         input: "/input",
         cwd: "/cwd",
         session: "/session_id",
-        output: None,
+        output: Some("/output"),
         encoded: false,
         command: "command",
         path: &["path"],
@@ -1121,9 +1119,9 @@ static PI: Harness = Harness {
         rewrite: Support::Yes,
         context: Support::No,
         skill: Support::No,
-        redact: Support::NotYet,
-        stop: Support::NotYet,
-        prompt: Support::NotYet,
+        redact: Support::Yes,
+        stop: Support::Yes,
+        prompt: Support::Yes,
         grants: Support::No,
     },
     vocabulary: Vocabulary {
@@ -1395,6 +1393,10 @@ impl Harness {
         note: Option<&str>,
     ) -> Answer {
         match event {
+            // steer's own shape refuses a prompt or a stop the way it refuses
+            // a call.
+            _ if matches!(self.response, Response::Neutral)
+                && decision.updated_output.is_none() => {}
             Event::Stop => return self.render_stop(decision, note),
             Event::UserPromptSubmit | Event::UserPromptExpansion => {
                 return self.render_prompt(event, decision, note)
@@ -1700,6 +1702,12 @@ impl Harness {
             }
             Response::Antigravity => {
                 fields.insert("overwriteResult".into(), output.clone());
+            }
+            Response::Neutral => {
+                fields.insert("outcome".into(), json!("redact"));
+                fields.insert("updated_output".into(), output.clone());
+                append(&mut fields, "message", note.unwrap_or_default());
+                return Answer::stdout(body(fields));
             }
             _ => {
                 let mut nested = Map::new();
